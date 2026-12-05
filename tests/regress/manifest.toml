@@ -802,3 +802,161 @@ expect = {}
 strict = true
 exit = 0
 tags = ["fifo"]
+
+# ------------------------------------------------------------- handshakes
+[[case]]
+name = "handshake/ok"
+files = ["../fixtures/handshakes.sv"]
+top = "hs_ok"
+engines = ["pdr", "smtbmc"]
+args = ["--checks", "handshake"]
+expect = { "handshake:out_valid" = "PROVEN" }
+strict = true
+exit = 0
+tags = ["handshake"]
+
+[[case]]
+name = "handshake/drop"
+files = ["../fixtures/handshakes.sv"]
+top = "hs_drop"
+args = ["--checks", "handshake"]
+expect = { "handshake:out_valid" = "FAIL" }
+strict = true
+tags = ["handshake", "bug"]
+
+[[case]]
+name = "handshake/change"
+files = ["../fixtures/handshakes.sv"]
+top = "hs_change"
+args = ["--checks", "handshake"]
+expect = { "handshake:out_valid" = "FAIL" }
+strict = true
+tags = ["handshake", "bug"]
+
+[[case]]
+name = "handshake/obi"
+files = ["../fixtures/handshakes.sv"]
+top = "obi_ok"
+engines = ["pdr", "smtbmc"]
+args = ["--checks", "handshake"]
+expect = { "handshake:data_req_o" = "PROVEN" }
+strict = true
+exit = 0
+tags = ["handshake"]
+
+[[case]]
+name = "handshake/combinational"
+files = ["../fixtures/handshakes.sv"]
+top = "hs_comb"
+args = ["--checks", "handshake"]
+# No register behind out_valid: nothing to hold, no check.
+expect = {}
+strict = true
+exit = 0
+tags = ["handshake"]
+
+[[case]]
+name = "handshake/named"
+files = ["../fixtures/handshakes.sv"]
+top = "hs_named"
+args = ["--checks", "handshake", "--handshake", "push,accept,word"]
+expect = { "handshake:push" = "FAIL" }
+strict = true
+tags = ["handshake", "bug"]
+
+[[case]]
+name = "handshake/gated_clock"
+files = ["../fixtures/handshakes.sv"]
+top = "obi_gated"
+engines = ["pdr", "smtbmc"]
+args = ["--checks", "handshake"]
+# The request's register is on a gated clock, the address's on clk: checked
+# on clk. data_*_shadow_o are a sibling interface, not data (a cycle late,
+# they would change while the request waits).
+expect = { "handshake:data_req_o" = "PROVEN" }
+strict = true
+exit = 0
+tags = ["handshake"]
+
+[[case]]
+name = "handshake/gated_clock_bug"
+files = ["../fixtures/handshakes.sv"]
+top = "obi_gated"
+args = ["--checks", "handshake", "-P", "BUG=1"]
+expect = { "handshake:data_req_o" = "FAIL" }
+strict = true
+tags = ["handshake", "bug"]
+
+# ------------------------------------------------------ clock-domain crossings
+[[case]]
+name = "cdc/synchronized"
+files = ["../fixtures/cdc.sv"]
+top = "cdc_sync_ok"
+args = ["--checks", "cdc_unsync,cdc_gray"]
+expect = {}
+strict = true
+exit = 0
+tags = ["cdc"]
+
+[[case]]
+name = "cdc/unsynchronized"
+files = ["../fixtures/cdc.sv"]
+top = "cdc_unsync"
+args = ["--checks", "cdc_unsync,cdc_gray"]
+expect = { "cdc_unsync:q" = "WARN" }
+strict = true
+exit = 0
+tags = ["cdc"]
+
+[[case]]
+name = "cdc/gray"
+files = ["../fixtures/cdc.sv"]
+top = "cdc_gray_ok"
+args = ["--checks", "cdc_unsync,cdc_gray"]
+# PDR only: the proof needs g_a == gray(bin_a), which k-induction can't
+# find (with inc low, a state where they disagree lasts forever).
+engines = ["pdr"]
+expect = { "cdc_gray:g_a" = "PROVEN" }
+strict = true
+exit = 0
+tags = ["cdc"]
+
+[[case]]
+name = "cdc/binary_bus"
+files = ["../fixtures/cdc.sv"]
+top = "cdc_gray_bug"
+args = ["--checks", "cdc_unsync,cdc_gray"]
+expect = { "cdc_gray:c_a" = "FAIL" }
+strict = true
+tags = ["cdc", "bug"]
+
+[[case]]
+name = "cdc/gated_clock"
+files = ["../fixtures/cdc.sv"]
+top = "cdc_gated"
+args = ["--checks", "cdc_unsync,cdc_gray"]
+# The gated clock is the same domain: nothing crosses.
+expect = {}
+strict = true
+exit = 0
+tags = ["cdc"]
+
+[[case]]
+name = "assume/obi_bare"
+files = ["../fixtures/obi_requester.sv"]
+top = "obi_requester"
+# A response nobody asked for underflows the count of outstanding requests.
+expect = { "counter_overflow:pending" = "FAIL", "counter_underflow:pending" = "FAIL", "handshake:req_o" = "PROVEN" }
+strict = true
+tags = ["assume", "handshake", "bug"]
+
+[[case]]
+name = "assume/obi"
+files = ["../fixtures/obi_requester.sv"]
+top = "obi_requester"
+args = ["--assume", "{dir}/../fixtures/obi_requester_assume.sv"]
+engines = ["pdr"]
+expect = { "counter_overflow:pending" = "PROVEN", "counter_underflow:pending" = "PROVEN", "handshake:req_o" = "PROVEN" }
+strict = true
+exit = 0
+tags = ["assume", "handshake"]

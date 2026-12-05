@@ -347,8 +347,12 @@ def analyse_fsms(nl: Netlist, fsm_json: str, reset_names: dict | None = None, re
                              f"unreachable: {why}"))
 
         sub = {s: {t for t in edges.get(s, ()) if t in reach} for s in reach}
-        for comp in _sccs(reach, sub):
-            if comp & start:
+        # An initialization state left unconditionally (no self-loop), with
+        # every other state one strongly connected set: the reset state is
+        # transient, not a way out that the others lost.
+        init_only = not any(s in sub.get(s, ()) for s in start & reach)
+        for comp in sorted(_sccs(reach, sub), key=sorted):
+            if comp & start or (init_only and len(comp) > 1 and comp == reach - start):
                 continue
             leaves = any(t not in comp for s in comp for t in sub.get(s, ()))
             if not leaves:

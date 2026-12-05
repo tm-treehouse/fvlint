@@ -11,7 +11,8 @@ import unittest
 
 from fvlint.elaborate import (ASSUME_LIB, ASSUME_LIB_FILE, HDL_EXT, MAX_FSM_RETRIES, AssumePort, Sources,
                               assumption_ports, _fsm_commands, _slang_arg, _stage, elaborate,
-                              elaborate_without_full_case, failed_fsm, read_commands, without_full_case)
+                              elaborate_without_full_case, failed_fsm, piecewise_registers, read_commands,
+                              without_full_case)
 from fvlint.tools import ToolError
 
 from .support import TempDirCase
@@ -52,7 +53,8 @@ class FakeTools:
 
 class ScriptedTools(FakeTools):
     """A FakeTools whose successive Yosys runs write the given outputs, return
-    the given codes and leave the given logs (also as NAME.log.full)."""
+    the given codes and leave the given logs (also as NAME.log.full); outputs
+    given as a dict say what each file holds (else "{}")."""
 
     def __init__(self, plan):
         super().__init__()
@@ -66,7 +68,7 @@ class ScriptedTools(FakeTools):
                 f.write(log)
         for out in outputs:
             with open(os.path.join(cwd, out), "w") as f:
-                f.write("{}")
+                f.write(outputs[out] if isinstance(outputs, dict) else "{}")
         return rc
 
 
@@ -354,6 +356,44 @@ class Elaboration(TempDirCase):
         self.assertIn("on irq_state, u.st; FSM checks skip them", r["fsm_warning"])
         self.assertEqual(tools.runs[2][1], "read_rtlil fvl_elab.il\n" + _fsm_commands(["irq_state", "u.st"]))
 
+    def test_fsm_extraction_skips_piecewise_registers(self):
+        # After the first stop, the registers written piece by piece (arrays,
+        # structs) are left out all at once.
+        main = json.dumps({"modules": {"t": {
+            "cells": {"$driver$arr[0]": {"type": "$adff", "connections": {"Q": [2, 3]}},
+                      "$driver$arr[1]": {"type": "$adff", "connections": {"Q": [4, 5]}},
+                      "$driver$st": {"type": "$dff", "connections": {"Q": [6, 7]}}},
+            "netnames": {"arr": {"bits": [2, 3, 4, 5]}, "st": {"bits": [6, 7]}, "irq_state": {"bits": [8]}}}}})
+        crash = "Extracting FSM `\\irq_state' from module `\\t'.\nERROR: Assert failed\n"
+        tools = ScriptedTools([({"main.json": main}, 1, crash), (("fsm.json",), 0, "")])
+        r = elaborate(Sources(files=[self.rtl]), "top", "yosys", tools, self.out)
+        self.assertEqual(tools.runs[1][1], "read_rtlil fvl_elab.il\n" + _fsm_commands(["irq_state"], ["arr"]))
+        self.assertIn('fsm_encoding "none" w:irq_state w:arr\n', tools.runs[1][1])
+        self.assertIn("on irq_state; FSM checks skip it and 1 register written piece by piece", r["fsm_warning"])
+        # Stopping on one of them again: the pattern didn't help, give up.
+        crash2 = "Extracting FSM `\\arr' from module `\\t'.\nERROR: Assert failed\n"
+        tools = ScriptedTools([({"main.json": main}, 1, crash), ((), 1, crash2)])
+        r = elaborate(Sources(files=[self.rtl]), "top", "yosys", tools, self.out)
+        self.assertEqual((len(tools.runs), r["fsm"]), (2, None))
+        # It stopped on a piecewise register first: the others are left out with it.
+        tools = ScriptedTools([({"main.json": main}, 1, crash2), (("fsm.json",), 0, "")])
+        r = elaborate(Sources(files=[self.rtl]), "top", "yosys", tools, self.out)
+        self.assertEqual(tools.runs[1][1], "read_rtlil fvl_elab.il\n" + _fsm_commands(["arr"], []))
+
+    def test_piecewise_registers(self):
+        path = self.write("m.json", json.dumps({"modules": {"t": {
+            "cells": {"a0": {"type": "$dff", "connections": {"Q": [2]}},
+                      "a1": {"type": "$sdffe", "connections": {"Q": [3]}},
+                      "add": {"type": "$add", "connections": {"Y": [4]}},
+                      "one": {"type": "$dff", "connections": {"Q": [5, 6]}},
+                      "m": {"type": "$mem_v2", "connections": {"RD_DATA": [7]}}},
+            "netnames": {"a": {"bits": [2, 3]}, "half": {"bits": [3, 4, "0"]}, "whole": {"bits": [5, 6]},
+                         "alias": {"bits": [2, 3]}, "mix": {"bits": [4, 7]}}}}}))
+        self.assertEqual(piecewise_registers(path), ["a", "alias"])
+        self.assertEqual(piecewise_registers(os.path.join(self.tmp, "missing.json")), [])
+        self.assertEqual(piecewise_registers(self.write("bad.json", "{not json")), [])
+        self.assertEqual(piecewise_registers(self.write("e.json", "{}")), [])
+
     def test_fsm_extraction_retries_give_up(self):
         crash = "Extracting FSM `\\a' from module `\\t'.\nERROR: Assert failed\n"
         tools = ScriptedTools([(("main.json",), 1, crash)] + [((), 1, crash)] * 3)      # the same register again
@@ -387,6 +427,18 @@ class Elaboration(TempDirCase):
         self.assertIn('setattr -set fsm_encoding "none" w:a w:g?0?.st w:x?y w:p?q w:b?s\nfsm_detect\n',
                       _fsm_commands(["a", "g[0].st", "x*y", "p?q", "b\\s"]))
 
+    def test_fsm_commands_exact_names(self):
+        self.assertIn('setattr -set fsm_encoding "none" w:u_a.u_b.st w:*.u_b.st w:u_c.u_d.arr w:x?0?\n',
+                      _fsm_commands(["u_a.u_b.st"], ["u_c.u_d.arr", "x[0]"]))
+        self.assertIn('setattr -set fsm_encoding "none" w:p\n', _fsm_commands([], ["p"]))
+
+    def test_fsm_commands_skip_every_instance(self):
+        # A register deeper than one level is skipped in every instance of its
+        # module, by its last two levels; a pattern shared by two is given once.
+        self.assertIn('setattr -set fsm_encoding "none" w:u_a.u_fifo.g?0?.storage w:*.g?0?.storage '
+                      'w:u_b.u_fifo.g?0?.storage\n',
+                      _fsm_commands(["u_a.u_fifo.g[0].storage", "u_b.u_fifo.g[0].storage"]))
+
     def test_assumptions(self):
         assume = self.write("fv/assume.sv", "module fvlint_assumptions(input [1:0] lane); endmodule\n")
         tools = FakeTools()
@@ -403,6 +455,7 @@ class Elaboration(TempDirCase):
         with open(os.path.join(cwd, ASSUME_LIB_FILE)) as f:
             self.assertEqual(f.read(), ASSUME_LIB)
         self.assertIn("module fvl_assume_handshake", ASSUME_LIB)
+        self.assertIn("module fvl_assume_obi", ASSUME_LIB)
 
     def test_assumption_port_names(self):
         ports = {"a": {"direction": "input", "bits": [2]}, "b": {"direction": "input", "bits": [3, 4]},

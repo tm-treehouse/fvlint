@@ -35,7 +35,7 @@ import re
 import sys
 import tomllib
 
-# key -> (option, kind).  kinds: str, int, num, flag, path, paths, defs, list, raw.
+# key -> (option, kind).  kinds: str, int, num, flag, path, paths, defs, list, repeat, raw.
 KEYS = {
     "top": ("--top", "str"),
     "files": (None, "paths"),
@@ -64,6 +64,7 @@ KEYS = {
     "horizon": ("--horizon", "cycles"),
     "checks": ("--checks", "list"),
     "dead_branches": ("--dead-branches", "flag"),
+    "handshakes": ("--handshake", "repeat"),
     "fail_on": ("--fail-on", "str"),
     "jobs": ("-j", "int"),
     "args": (None, "raw"),
@@ -132,6 +133,9 @@ def entry_argv(entry: dict, base: str) -> list:
                 argv += [opt, it]
         elif kind == "list":
             argv += [opt, ",".join(_strs(key, value))]
+        elif kind == "repeat":                                  # the option once per item
+            for item in _strs(key, value):
+                argv += [opt, item]
         else:                                                   # raw command-line arguments
             argv += _strs(key, value)
     return argv + files

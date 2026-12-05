@@ -8,7 +8,9 @@ occasionally a second clock or a falling-edge register, and constructs
 fvlint settles without a proof: case statements in FSM states, up/down
 counters under a small --horizon, full_case on 'x or valued signals,
 parameter guards), shifts and divisions by registers, sums stored in fewer
-bits, four-entry FIFOs with one guard wrong or none, and sometimes an
+bits, four-entry FIFOs with one guard wrong or none, stream sources that
+keep their requests or don't (the oracle keeps the last cycle in registers
+of its own), and sometimes an
 assumption on an internal net (the same assume statement in fvlint's
 --assume file and in the oracle's copy), runs fvlint on each (half of them
 with --dead-branches), and then checks every verdict with an independent
@@ -92,6 +94,8 @@ class Design:
     assumptions: list = field(default_factory=list)
     # Run with --dead-branches (drawn from its own random stream).
     dead_branches: bool = False
+    # Verilog only the oracle's copy gets (registers a monitor needs), after fvo_gate.
+    oracle_lines: list = field(default_factory=list)
 
     def assume_file(self) -> str:
         """The fvlint_assumptions module for `assumptions`."""
@@ -327,6 +331,8 @@ def generate(seed: int) -> Design:
     if extra3:
         lines[0] = lines[0].replace(");", ", output [7:0] o3);", 1)
         lines.append(f"  assign o3 = {{{', '.join(extra3)}}};")
+    # (Last: it adds ports of its own to the header.)
+    _handshake_construct(d, random.Random(seed * 49979687 + 97), lines, single_clock=not two_clocks and neg is None)
     lines.append("endmodule")
     d.text = "\n".join(lines) + "\n"
     d.record()
@@ -514,6 +520,28 @@ def _width_constructs(d: Design, g: random.Random, lines: list, widths: list, si
     return out
 
 
+def _handshake_construct(d: Design, g: random.Random, lines: list, single_clock: bool):
+    """A stream source on ports of its own (hs_valid, hs_ready, hs_data), in a
+    one-clock design: correct, or one that drops valid (when in1) or takes
+    new data (when in2) while its request waits.  The oracle remembers the
+    last cycle in registers of its own."""
+    use, bug = g.random() < 0.4, g.choice(["none", "none", "drop", "change"])
+    if not (use and single_clock):
+        return
+    lines[0] = lines[0].replace(");", ", output reg hs_valid, input hs_ready, output reg [3:0] hs_data);", 1)
+    take = "!hs_valid || hs_ready" + (" || in1" if bug == "drop" else "")
+    if bug == "change":
+        body = "begin if (!hs_valid || hs_ready) hs_valid <= in0; if (in2) hs_data <= din; end"
+    else:
+        body = f"if ({take}) begin hs_valid <= in0; hs_data <= din; end"
+    lines.append(f"  always @(posedge clk) if (rst) hs_valid <= 1'b0; else {body}")
+    d.regs += [("hs_valid", 1), ("hs_data", 4)]
+    d.oracle_lines += ["reg fvo_hs_p = 1'b0;", "reg [3:0] fvo_hs_q = 4'd0;",
+                       "always @(posedge clk) begin fvo_hs_p <= fvo_gate && hs_valid && !hs_ready; "
+                       "fvo_hs_q <= hs_data; end"]
+    d.monitor(("handshake", "hs_valid"), "fvo_hs_p", "(fvo_hs_p && (!hs_valid || hs_data != fvo_hs_q))")
+
+
 # -------------------------------------------------------------------- oracle
 
 
@@ -563,6 +591,7 @@ def oracle_text(design: Design, asserts: list, hold: int, edge: str | None = Non
         "  always @(posedge fvo_gclk) if (fvo_n != 8'hff) fvo_n <= fvo_n + 8'd1;",
         f"  always @* if (fvo_n < 8'd{hold}) assume (rst); else assume (!rst);",
         f"  wire fvo_gate = {design.gate};",
+        *(f"  {line}" for line in design.oracle_lines),
     ]
     first = len(lines) + 1
     lines += [f"  always @* if (fvo_gate) assert (!({a}));" for a in asserts]

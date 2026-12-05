@@ -6,8 +6,9 @@ SPDX-License-Identifier: ISC
 
 fvlint finds common hardware structures in your RTL (counters, `unique`/`parallel_case`
 statements, variable part-selects and shifts, divisions, narrowing assignments,
-non-power-of-two memories, FIFOs, FSMs), generates a small property for each one
-and proves it on **just the logic around that structure**. You get lint-style output and lint-style speed, but each result
+non-power-of-two memories, FIFOs, valid/ready and req/gnt interfaces, clock-domain
+crossings, FSMs), generates a small property for each one and proves it on
+**just the logic around that structure**. You get lint-style output and lint-style speed, but each result
 is a formal proof or a counterexample trace, not a pattern match.
 
 It is built entirely on open-source tools: Yosys for elaboration,
@@ -38,12 +39,19 @@ INFO  fsm_summary:u_framer.st             examples/demo/demo_top.sv:61  4 reacha
 | `truncation` | arithmetic result stored in fewer bits (`q <= a + b` with a narrow `q`) | the dropped bits are 0 (signed: copies of the sign) where the result is used |
 | `mem_addr` | memory whose depth is not a power of two | read/write addresses stay in range when enabled |
 | `fifo_overflow` / `fifo_underflow` | memory written at one pointer register and read at another (a FIFO) | no write while it is full (without a read), no read while it is empty |
+| `handshake` | output `*_valid`/`*_req` with input `*_ready`/`*_gnt` (top-level ports) | once raised without ready, valid stays high and its data unchanged until ready |
+| `cdc_unsync` (warning) | register reading another clock domain | it does so through a two-register synchronizer |
+| `cdc_gray` | register whose bits cross to another domain through synchronizers | it changes at most one of those bits per clock |
 | `fsm_unreachable` | FSM state register | every assigned or decoded state is reachable from reset |
 | `fsm_trap` (warning) | FSM state register | the FSM can get back to its reset state from every reachable state |
 | `dead_branch` (warning, opt-in) | if/else arm, case item, `?:` choice | the branch is taken in some state reachable from reset |
 
 Logic disabled by a parameter, even through a wire or an expression such as
-`ENABLE_IRQ && timer`, is recognized as dead and isn't checked at all.
+`ENABLE_IRQ && timer`, is recognized as dead and isn't checked at all. A
+check on an operand (an index, a shift amount, a divisor, a sum) applies
+only while the operand isn't a don't-care: a value the code leaves `'x`
+(`alu_out = 'bx` before a case, or a function result slang leaves undefined
+on a path that doesn't compute it) can't make a finding.
 
 ### Settled without a proof
 
@@ -76,7 +84,10 @@ Some checks are reported as `INFO` without a proof; `results.json` gives the
 
 ### Truncation
 
-`truncation` looks only at result bits that nothing reads and no one named:
+`truncation` looks at sums, differences, products and negations (not
+shifts, which drop their top bits on purpose; `shift_range` checks a shift
+that moves everything out), and only at result bits that nothing reads and
+no one named:
 an explicit slice of a named wire (`wire [7:0] s = a + b; q <= s[3:0]`) is a
 choice, not a truncation. Only bits that can actually be set count: an
 unsized constant makes Yosys compute `c + 1` in 32 bits, but for a 4-bit `c`
@@ -95,6 +106,42 @@ After the first overflow or underflow the count no longer matches the FIFO,
 so later events aren't judged: every `FAIL` is the first real one. A FIFO
 whose pointers can be loaded in mid-run (a flush) can't be counted this way
 and gets no FIFO checks.
+
+### Handshakes
+
+A handshake is a 1-bit output named like `out_valid` or `data_req_o` with a
+1-bit input that accepts it, `out_ready` or `data_gnt_i`: the same prefix
+and suffix, `valid`/`vld` with `ready`/`rdy`, `req`/`request` with
+`gnt`/`grant`/`ack`/`ready`. Its data are the other outputs with the same
+prefix and suffix, except other requests and the outputs of a sibling
+interface: next to `data_req_shadow_o` (Ibex's lockstep copy of the bus),
+the `*_shadow_o` outputs belong to that one, and outputs under a longer
+prefix, with a 1-bit strobe and a wider payload among them, are one of their
+own (PicoRV32's look-ahead `mem_la_read`, `mem_la_addr`, ... next to
+`mem_valid`); two halves of one value (`out_data_hi`, `out_data_lo`) stay
+data. The rule is AXI-Stream's, and
+OBI's for requests: once valid is high in a cycle without ready, it is still
+high in the next cycle, with the data unchanged. fvlint checks the design's
+own outputs, on the clock of the registers behind valid, followed back
+through clock gates to the top-level clock (a combinational valid has
+nothing to hold); for its inputs, assume the same with
+`fvl_assume_handshake`. Only
+top-level ports count, so run a block as the top to check its interfaces.
+`--handshake VALID,READY[,DATA...]` (`handshakes = [...]` in a project file)
+names one the names don't give away, or the exact data of one they do: on
+Ibex, for instance, without the write data, which means nothing for a load.
+
+### Clock-domain crossings
+
+A register's clock domain is the root of its clock: a clock gate (`clk &
+en`) is the same domain, a divided clock (a register's output) its own. A
+register that reads another domain's register, through logic but no other
+register, is a `cdc_unsync` warning unless it is the first stage of a
+synchronizer: it samples one bit directly, and its output goes on to a
+register of its own domain and nothing else. A multi-bit register whose bits
+each cross through synchronizers is `cdc_gray`: it must change at most one
+of them per clock, or the other side can see a mix of old and new bits
+(Gray-coded FIFO pointers). Resets and top-level inputs are left out.
 
 ### Dead branches
 
@@ -190,7 +237,9 @@ reset is asserted (control inputs computed from the reset, such as
 `!rst_n || err`, are evaluated with it applied); Yosys' own guess of the reset
 state is used only for an asynchronous reset. Transitions taken while a reset
 is asserted are ignored when looking for trap states, so synchronous-reset
-FSMs work too.
+FSMs work too. A reset state the FSM leaves unconditionally, with every other
+state one set it moves around in (Ibex's instruction cache starts in
+`OUT_OF_RESET`), only initializes: that set isn't reported as a trap.
 
 ### Reset model
 
@@ -320,7 +369,7 @@ jobs:
         config: [default, irq]
     steps:
       - uses: actions/checkout@v7
-      - uses: tm-treehouse/fvlint@v0.7.0
+      - uses: tm-treehouse/fvlint@v0.8.0
         with:
           config: fvlint.toml        # the default
           configs: ${{ matrix.config }}
@@ -340,7 +389,11 @@ already has findings on new ones only, give its configurations a `baseline`
 minimal repository set up this way: a small design, a project file,
 assumptions, waivers and the workflow, with its CI passing.
 [picorv32-fvlint](https://github.com/tm-treehouse/picorv32-fvlint) runs
-fvlint on a real core, PicoRV32.
+fvlint on a real core, PicoRV32, and
+[ibex-fvlint](https://github.com/tm-treehouse/ibex-fvlint) on a large
+SystemVerilog one, lowRISC's Ibex, in three parameter sets (one with
+CHERIoT, lockstep and an instruction cache), with an environment from the
+assumption library and reviewed waivers.
 
 ### Results
 
@@ -400,6 +453,7 @@ active:
 | `fvl_assume_stable #(W, RST_ACTIVE) (clk, rst, v)` | `v` keeps its value from the first cycle after reset (configuration inputs, straps) |
 | `fvl_assume_handshake #(W, RST_ACTIVE) (clk, rst, valid, ready, data)` | a raised `valid` stays raised, with `data` unchanged, until a clock edge with `ready` |
 | `fvl_assume_pulse #(RST_ACTIVE) (clk, rst, p)` | `p` is never high in two consecutive cycles |
+| `fvl_assume_obi #(W, RST_ACTIVE) (clk, rst, req, gnt, rvalid)` | an OBI-style bus grants only a pending request and answers (`rvalid`) only granted ones, a cycle or more later; `W` bits count the outstanding ones |
 
 ```systemverilog
 module fvlint_assumptions (input clk, input rst_n, input in_valid, input in_ready,
@@ -510,7 +564,7 @@ fvlint's own suite:
 | Suite | What it covers |
 |---|---|
 | `tests/unit/` | unit tests of every module's internals, no toolchain needed (about 2 s). Netlists are built by hand for exact edge cases and also loaded from committed Yosys snapshots of `tests/unit/data/rtl` for the shapes Yosys really produces; SymbiYosys log parsing is tested on lines in the formats of real runs, verbatim for the irregular ones (a step-0 failure has no step number). The scheduler is tested with a scripted solver (refinement, replay, batching, deep BMC, vacuity) that also checks every job it is handed is closed (no bit a checker reads is left undriven), and against a solver that answers from a per-property truth table over many random mixes, so its verdicts must follow from the truth; external tools are tested with stub executables. Kept honest by branch coverage and mutation testing (below). |
-| `tests/regress/manifest.toml` | 112 case runs over the fixtures in `tests/fixtures`. Each fixture has clean structures and planted bugs, including a reproduction for every defect found in the design review: multi-clock false proofs, vacuous assumptions, parameter-disabled logic, synchronous-reset FSM traps, reset synchronizers, signed counters, register-bounded timers; and for the patterns found on PicoRV32: case statements in unreachable states, parameter-guarded timers, harmless and harmful `full_case` pragmas, wide counters and the horizon, up/down counters, statements told apart by FSM state, a module instantiated twice; and clean, guarded and buggy fixtures for every newer check (shifts, divisions, assumptions on internal nets, dead branches, truncation, FIFOs) and for baselines. Many cases run under both engines, plus a 200-counter throughput case. |
+| `tests/regress/manifest.toml` | 130 case runs over the fixtures in `tests/fixtures`. Each fixture has clean structures and planted bugs, including a reproduction for every defect found in the design review: multi-clock false proofs, vacuous assumptions, parameter-disabled logic, synchronous-reset FSM traps, reset synchronizers, signed counters, register-bounded timers; and for the patterns found on PicoRV32: case statements in unreachable states, parameter-guarded timers, harmless and harmful `full_case` pragmas, wide counters and the horizon, up/down counters, statements told apart by FSM state, a module instantiated twice; and clean, guarded and buggy fixtures for every newer check (shifts, divisions, assumptions on internal nets, dead branches, truncation, FIFOs, handshakes, clock-domain crossings) and for baselines, and an Ibex-like requester on a gated clock with lockstep shadow outputs. Many cases run under both engines, plus a 200-counter throughput case. |
 | `fvlint.fuzz` | soundness fuzzer: random designs (counters, registered guards, case statements, part-selects including narrow signed indices, memories, state machines (some overridden after the reset branch), second clocks, falling edges, synchronized resets, and flops that look like reset stages but that data can set; and the constructs fvlint settles without a proof: case statements inside FSM states, up/down counters under a small `--horizon`, `full_case` on signals set to `'x` or to a value first, parameter guards; and shifts and divisions by registers, sums stored in fewer bits, four-entry FIFOs with one guard wrong or none, and assumptions on internal nets). The generator writes down, for each construct it builds, when it is active and when it goes wrong, as plain Verilog. An independent oracle appends those monitors to its own copy of the design and re-checks every `PROVEN`, `VACUOUS`, `FAIL` and unreachable-state verdict, and the `INFO` verdicts that skip a proof (dead logic, the horizon), with a plain bounded model check: it uses none of fvlint's netlist, slicing, refinement, lemmas, PDR, check parameters, path conditions or reset discovery. A harmless `full_case` must be one the generator set to `'x`, and a construct whose parameter guard is 1 must have a check. Half the designs also run with `--dead-branches`: fvlint writes each branch's condition down as Verilog over the design's signals, and the oracle must reach every branch fvlint says is taken (within its witness's step) and must not reach one it says is dead; only that condition comes from fvlint's netlist. |
 
 ```
@@ -570,7 +624,7 @@ or on demand.
   clocks, with several write ports, or whose pointers aren't plain registers
   (a read pointer computed ahead for a first-word-fall-through FIFO) aren't
   recognised.
-* **`truncation`** sees arithmetic (`+`, `-`, `*`, `<<`, unary `-`) whose
+* **`truncation`** sees arithmetic (`+`, `-`, `*`, unary `-`) whose
   result is wider than what is kept. Verilog sizes `a + b` to its widest
   operand or the destination, so a sum that overflows into a destination
   as wide as its operands loses its carry inside the expression; that is

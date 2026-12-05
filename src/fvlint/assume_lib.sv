@@ -69,3 +69,20 @@ module fvl_assume_pulse #(parameter RST_ACTIVE = 1) (input clk, input rst, input
   always @(posedge clk) prev <= rst != RST_ACTIVE && p;
   always @* if (prev && rst != RST_ACTIVE) assume (!p);
 endmodule
+
+// An OBI-style bus (req/gnt/rvalid) seen from the requester: the other side
+// grants only a pending request, and answers (rvalid) only requests it has
+// granted, at least one cycle after the grant.  W bits count the requests
+// granted and not yet answered; make it wide enough for the most the
+// requester can have outstanding.
+module fvl_assume_obi #(parameter integer W = 4, parameter RST_ACTIVE = 1)
+    (input clk, input rst, input req, input gnt, input rvalid);
+  reg [W-1:0] outstanding = {W{1'b0}};
+  always @(posedge clk)
+    if (rst == RST_ACTIVE) outstanding <= {W{1'b0}};
+    else outstanding <= outstanding + {{(W-1){1'b0}}, req && gnt} - {{(W-1){1'b0}}, rvalid};
+  always @* if (rst != RST_ACTIVE) begin
+    assume (!gnt || req);
+    assume (!rvalid || outstanding != {W{1'b0}});
+  end
+endmodule

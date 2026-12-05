@@ -5,6 +5,93 @@ SPDX-License-Identifier: ISC
 
 # Changelog
 
+## 0.8.0
+
+Interfaces and clock domains, and fixes from running fvlint on Ibex, a
+SystemVerilog RISC-V core.
+
+### New checks (on by default)
+
+* `handshake`: a top-level output `*_valid` or `*_req` with an input
+  `*_ready`, `*_gnt` or `*_ack` (and Ibex-style `_o`/`_i` suffixes) is a
+  handshake; its data are the other outputs with the same prefix. Once valid
+  is high without ready, it stays high, with the data unchanged, until
+  ready. `--handshake VALID,READY[,DATA...]` (`handshakes` in a project file)
+  names one by hand or gives its exact data. Other requests and a sibling
+  interface's outputs aren't data: `*_shadow_o` next to
+  `data_req_shadow_o` (Ibex's lockstep copies), and a group under a longer
+  prefix with a 1-bit strobe and a payload of its own (PicoRV32's
+  look-ahead `mem_la_*` next to `mem_valid`). The check runs on the
+  top-level clock behind the registers, through clock gates.
+* `cdc_unsync` (WARN, no solver): a register that reads another clock
+  domain other than through a two-register synchronizer. Clock gates are
+  followed back to their clock, so a gated clock is the same domain.
+* `cdc_gray`: a register whose bits each cross to another domain through a
+  synchronizer changes at most one of them per clock.
+
+### Assumption library
+
+* `fvl_assume_obi #(W, RST_ACTIVE) (clk, rst, req, gnt, rvalid)`: an
+  OBI-style bus grants only a pending request and answers only granted
+  ones, at least a cycle later. Without it, Ibex executes instructions it
+  never fetched and then misbehaves on its data bus.
+
+### Behaviour changes
+
+* Checks on an operand (`index_range`, `shift_range`, `div_zero`,
+  `truncation`) apply only while the operand isn't a don't-care (`'x`): a
+  value the code leaves undefined where it isn't used, such as a function
+  result slang leaves `'x` on a path that doesn't compute it, no longer makes
+  a false `FAIL`. Found on Ibex's compressed decoder.
+* A cone whose clock comes from its own logic (a clock gate, `clk & en`)
+  is proven with the multi-clock model. SymbiYosys rejected such a job in
+  its one-clock model (a tool `ERROR`), and that model would have let the
+  gated registers update while the gate is off. Found on Ibex's register
+  file.
+* `truncation` no longer looks at left shifts: they drop their top bits on
+  purpose (masks), and slang turns a constant shift into wiring that leaves
+  a variable shift's top bits unread, which looked like a truncation (Ibex's
+  CHERIoT bounds). `shift_range` still checks a shift that moves every bit
+  out.
+* `fsm_trap` leaves out an initialization state: when the reset state is
+  left unconditionally and every other reachable state is one strongly
+  connected set, that set is how the FSM runs, not a trap (Ibex's
+  instruction cache, `OUT_OF_RESET`). A reset state that can wait (an
+  `IDLE` with a self-loop) still makes the set a trap, and so does a single
+  state that is never left. Several traps of one FSM are reported in a
+  fixed order.
+* When Yosys' `fsm_extract` stops on a register (an internal assertion),
+  the retry skips that register in every instance of its module, not only
+  the one it stopped on, and with it every register written piece by
+  piece (unpacked arrays and structs: several flip-flop cells behind one
+  wire), where it mostly stops; up to five retries instead of three. Ibex
+  with CHERIoT and lockstep has 158 of them (capability CSRs, the
+  instruction cache's fill buffers, FIFO storage), which used to cost
+  every FSM check; now one retry does it.
+
+### Tests
+
+* Unit tests for every cell type the clock walk passes and what each says
+  about the clock's sense, synchronizer look-alikes within one domain, a
+  combinational loop behind a crossing, and every accept name and sibling
+  rule of the handshake search; the new modules' mutation survivors are
+  killed or listed with a reason.
+
+* The fuzzer generates stream sources that keep their requests, drop them
+  or change their data; its oracle watches them through registers of its
+  own (`Design.oracle_lines`, only in the oracle's copy).
+* Regression cases for handshakes (valid/ready and OBI names, combinational,
+  named by hand, an Ibex-like requester on a gated clock with lockstep
+  shadow outputs) and clock-domain crossings (synchronized, unsynchronized,
+  Gray and binary buses, a gated clock).
+
+### Examples
+
+* [ibex-fvlint](https://github.com/tm-treehouse/ibex-fvlint): lowRISC's
+  Ibex with fvlint in CI, in three parameter sets (one with CHERIoT,
+  lockstep and an instruction cache), with an environment built from the
+  assumption library and reviewed waivers.
+
 ## 0.7.0
 
 Two more checks, on by default: truncation and FIFOs.

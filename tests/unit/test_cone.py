@@ -139,6 +139,24 @@ class ClockDomains(unittest.TestCase):
         nl, qa, *_ = self.two(pol_b=0)
         self.assertTrue(needs_multiclock(nl, slice_spec(nl, qa, ["a", "b"], 0)))
 
+    def test_a_derived_clock_forces_multiclock(self):
+        # A clock gate in the job (clk & en): its registers hold while it is
+        # off, which only the multi-clock model has (and SymbiYosys rejects a
+        # derived clock without it).
+        b = NB()
+        clk, en = b.input("clk")[0], b.input("en")[0]
+        gclk = b.op("$and", A=[clk], B=[en])[0]
+        q = b.new(1)
+        b.ff(b.input("d"), gclk, q=q, name="a")
+        nl = b.build()
+        spec = slice_spec(nl, q, ["a"], 0)
+        self.assertIn(nl.driver[gclk].cell, spec.keep)
+        self.assertEqual(clocks(nl, spec), {(gclk, 1)})
+        self.assertTrue(needs_multiclock(nl, spec))
+        # A clock from outside the job (a port, or logic the slice cut) is fine.
+        spec.keep.discard(nl.driver[gclk].cell)
+        self.assertFalse(needs_multiclock(nl, spec))
+
     def test_latch_forces_multiclock(self):
         b = NB()
         q = b.new(1)

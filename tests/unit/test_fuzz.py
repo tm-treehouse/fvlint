@@ -65,7 +65,7 @@ class Generator(unittest.TestCase):
     def test_monitors_only_name_signals_of_the_design(self):
         for seed in range(1, 80):
             d = fuzz.generate(seed)
-            declared = set(IDENT.findall(d.text))
+            declared = set(IDENT.findall(d.text + "\n".join(d.oracle_lines)))   # (the oracle's own registers too)
             for key, m in d.monitors.items():
                 with self.subTest(seed=seed, key=key):
                     self.assertEqual(len(m["en"]), len(m["bad"]))
@@ -92,7 +92,10 @@ class Generator(unittest.TestCase):
         self.assertEqual(m[("div_zero", "dq")], {"en": ["in0"], "bad": ["(in0 && (r3 == 2'd0))"]})   # and a division
         # and a 5-bit register plus din stored in 3 bits (its own stream too)
         self.assertEqual(m[("truncation", "tq")], {"en": ["1'b1"], "bad": ["(1'b1 && ((8'd0 + r2 + din) > 8'd7))"]})
-        self.assertEqual(len(m), 13)
+        # and a stream source, watched through the oracle's registers of the last cycle
+        self.assertEqual(m[("handshake", "hs_valid")],
+                         {"en": ["fvo_hs_p"], "bad": ["(fvo_hs_p && (!hs_valid || hs_data != fvo_hs_q))"]})
+        self.assertEqual(len(m), 14)
 
     def test_case_and_part_select_monitors(self):
         seen = set()
@@ -296,10 +299,40 @@ class Generator(unittest.TestCase):
                 self.assertEqual(outs.group(1).split(", ") if outs else [],
                                  (["tq"] if tq else []) + (["frd"] if full else []))
                 if outs:
-                    self.assertIn("output [7:0] o3);", text.splitlines()[0])
+                    self.assertIn("output [7:0] o3", text.splitlines()[0])
         self.assertEqual(seen, {("trunc", False), ("trunc", True), ("fifo", "fc != 3'd4", "fc != 3'd0"),
                                 ("fifo", "1'b1", "fc != 3'd0"), ("fifo", "fc != 3'd5", "fc != 3'd0"),
                                 ("fifo", "fc != 3'd4", "1'b1")})
+
+    def test_handshake_construct(self):
+        seen = set()
+        for seed in range(1, 80):
+            d = fuzz.generate(seed)
+            line = [ln for ln in d.text.splitlines() if "hs_valid <= 1'b0" in ln]
+            with self.subTest(seed=seed):
+                if not line:
+                    self.assertNotIn(("handshake", "hs_valid"), d.monitors)
+                    self.assertEqual(d.oracle_lines, [])
+                    continue
+                self.assertNotIn("posedge clk2", d.text)
+                self.assertNotIn("negedge clk", d.text)
+                self.assertTrue(d.text.splitlines()[0].endswith(
+                    ", output reg hs_valid, input hs_ready, output reg [3:0] hs_data);"))
+                body = line[0].split(" else ", 1)[1]
+                kind = ("change" if "if (in2) hs_data <= din" in body else
+                        "drop" if "|| in1" in body else "none")
+                self.assertIn(body, ("if (!hs_valid || hs_ready) begin hs_valid <= in0; hs_data <= din; end",
+                                     "if (!hs_valid || hs_ready || in1) begin hs_valid <= in0; hs_data <= din; end",
+                                     "begin if (!hs_valid || hs_ready) hs_valid <= in0; if (in2) hs_data <= din; end"))
+                self.assertEqual(d.oracle_lines, [
+                    "reg fvo_hs_p = 1'b0;", "reg [3:0] fvo_hs_q = 4'd0;",
+                    "always @(posedge clk) begin fvo_hs_p <= fvo_gate && hs_valid && !hs_ready; "
+                    "fvo_hs_q <= hs_data; end"])
+                self.assertIn(("hs_data", 4), d.regs)
+                seen.add(kind)
+        self.assertEqual(seen, {"none", "drop", "change"})
+        text, _ = fuzz.oracle_text(fuzz.generate(10), ["x"], 1)
+        self.assertIn("  wire fvo_gate = !rst;\n  reg fvo_hs_p = 1'b0;\n", text)               # after the gate
 
     def test_op_constructs_of_known_designs(self):
         # Checked by hand: din << r0 into 6 bits loses everything from 6 on
@@ -367,7 +400,7 @@ class Generator(unittest.TestCase):
         self.assertEqual(fuzz.generate(9).regs, [("r0", 4), ("r1", 4), ("r2", 3), ("s1", 1), ("s2", 1), ("msk", 1),
                                                  ("tq", 4), ("fw", 2), ("fr", 2), ("fc", 3)])
         self.assertEqual(fuzz.generate(10).regs, [("r0", 2), ("r1", 5), ("r2", 5), ("r3", 2), ("ok0", 1), ("ok2", 1),
-                                                  ("tq", 3)])
+                                                  ("tq", 3), ("hs_valid", 1), ("hs_data", 4)])
 
     def test_clocks_and_dependencies(self):
         # Seed 7: r2 runs on clk2 and the memory address is r2; r1's checks

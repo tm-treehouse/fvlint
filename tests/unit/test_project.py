@@ -28,7 +28,7 @@ class EntryArgs(unittest.TestCase):
                  "recheck_waived": True, "engine": "pdr", "solver": "z3", "max_level": 2, "depth": 30,
                  "timeout": 60.5, "pdr_timeout": 10, "horizon": "2^48", "checks": ["mem_addr", "index_range"],
                  "fail_on": "unknown", "jobs": 4, "args": ["--no-cegar"], "baseline": "base/b.json",
-                 "dead_branches": True}
+                 "dead_branches": True, "handshakes": ["push,accept,word", "a_req,a_gnt"]}
         b = os.path.join(os.sep, "proj")
         self.assertEqual(entry_argv(entry, b), [
             "--top", "t", "-f", os.path.join(b, "a.f"), "-F", os.path.join(b, "b.f"), "-I", os.path.join(b, "inc"),
@@ -38,7 +38,9 @@ class EntryArgs(unittest.TestCase):
             "--engine", "pdr", "--solver", "z3", "--max-level", "2", "--depth", "30", "--timeout", "60.5",
             "--pdr-timeout", "10", "--horizon", "2^48", "--checks", "mem_addr,index_range", "--fail-on", "unknown",
             "-j", "4", "--no-cegar", "--baseline", os.path.join(b, "base", "b.json"), "--dead-branches",
-            os.path.join(b, "rtl", "a.sv"), "/abs/b.sv"])
+            "--handshake", "push,accept,word", "--handshake", "a_req,a_gnt", os.path.join(b, "rtl", "a.sv"),
+            "/abs/b.sv"])
+        self.assertEqual(entry_argv({"top": "t", "handshakes": "v,r"}, b), ["--top", "t", "--handshake", "v,r"])
         self.assertEqual(entry_argv({"top": "t", "dead_branches": False}, b), ["--top", "t"])
         self.assertEqual(entry_argv({"top": "t", "params": {"EN": True}}, b), ["--top", "t", "-P", "EN=1"])
 
