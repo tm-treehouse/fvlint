@@ -61,6 +61,63 @@ class Names(unittest.TestCase):
                       ("data_shadowed_o", "output", 1))
         self.assertEqual(find(nl), [("data_req_o", "data_gnt_i", ["data_addr_o", "data_shadowed_o"])])
 
+    def test_every_accept_name(self):
+        nl, _ = ports(("a_valid", "output", 1), ("a_rdy", "input", 1), ("b_vld", "output", 1), ("b_ready", "input", 1),
+                      ("c_req", "output", 1), ("c_grant", "input", 1), ("d_req", "output", 1), ("d_ack", "input", 1),
+                      ("e_request", "output", 1), ("e_gnt", "input", 1), ("f_request", "output", 1),
+                      ("f_grant", "input", 1), ("g_request", "output", 1), ("g_ready", "input", 1))
+        self.assertEqual([(v, r) for v, r, _ in find(nl)], [
+            ("a_valid", "a_rdy"), ("b_vld", "b_ready"), ("c_req", "c_grant"), ("d_req", "d_ack"),
+            ("e_request", "e_gnt"), ("f_request", "f_grant"), ("g_request", "g_ready")])
+
+    def test_first_accept_name_wins(self):
+        nl, _ = ports(("h_req", "output", 1), ("h_gnt", "input", 1), ("h_ack", "input", 1),
+                      ("Q_VALID", "output", 1), ("Q_ready", "input", 1), ("Q_READY", "input", 1))
+        self.assertEqual([(v, r) for v, r, _ in find(nl)], [("Q_VALID", "Q_ready"), ("h_req", "h_gnt")])
+
+    def test_sibling_tags_of_every_word(self):
+        # a_valid_dup, m_vld_dup, x_request_dup: another interface's valid;
+        # the outputs ending in _dup are its data.
+        for word in ("valid", "vld", "req", "request"):
+            with self.subTest(word=word):
+                nl, _ = ports(("a_" + word, "output", 1), ("a_" + ("ready" if "v" in word else "gnt"), "input", 1),
+                              ("a_data", "output", 4), ("a_" + word + "_dup", "output", 1),
+                              ("a_data_dup", "output", 4), ("a_data_dup_b", "output", 4),
+                              ("a_" + word + "_dup_b", "output", 1))
+                self.assertEqual(find(nl)[0][2], ["a_data"])
+
+    def test_names_that_are_not_data(self):
+        nl, _ = ports(("x_valid_q", "output", 1), ("x_ready", "input", 1), ("x_data_q", "output", 4),
+                      ("x_req_q", "output", 1),                             # a second request: its own
+                      ("x_cnt_req_lo_q", "output", 1),                      # a name with req in it
+                      ("x_addr_hi_q", "output", 4), ("x_addr_lo_q", "output", 4))   # halves of one value
+        found = {v: (r, d) for v, r, d in find(nl)}
+        self.assertEqual(found["x_valid_q"], ("x_ready", ["x_addr_hi_q", "x_addr_lo_q", "x_data_q"]))
+
+    def test_look_ahead_interface_is_not_data(self):
+        # PicoRV32: mem_la_* (a strobe and its payload) announce the next
+        # request one cycle early; they aren't mem_valid's data.
+        nl, _ = ports(("mem_valid", "output", 1), ("mem_ready", "input", 1), ("mem_addr", "output", 32),
+                      ("mem_instr", "output", 1), ("mem_la_read", "output", 1), ("mem_la_write", "output", 1),
+                      ("mem_la_addr", "output", 32), ("mem_wdata", "output", 32))
+        self.assertEqual(find(nl)[0][2], ["mem_addr", "mem_instr", "mem_wdata"])
+        # One-bit flags under a longer prefix, with no payload, stay data; so
+        # do wide halves; and a prefix that is itself an output stays data.
+        nl, _ = ports(("o_valid", "output", 1), ("o_ready", "input", 1), ("o_err_a", "output", 1),
+                      ("o_err_b", "output", 1), ("o_d_hi", "output", 4), ("o_d_lo", "output", 4),
+                      ("o_w", "output", 4), ("o_w_par", "output", 1), ("o_w_ext", "output", 4))
+        self.assertEqual(find(nl)[0][2], ["o_d_hi", "o_d_lo", "o_err_a", "o_err_b", "o_w", "o_w_ext", "o_w_par"])
+        nl, _ = ports(("p_valid", "output", 1), ("p_ready", "input", 1), ("p_q_stb", "output", 1),
+                      ("p_q_dat", "output", 2), ("p_d", "output", 2))         # a 2-bit payload is one too
+        self.assertEqual(find(nl)[0][2], ["p_d"])
+
+    def test_a_name_ending_in_an_underscore(self):
+        # A second request with no tail (a_req) gives no sibling tag.
+        nl, _ = ports(("a_valid", "output", 1), ("a_ready", "input", 1), ("a_req", "output", 1),
+                      ("a_dat_", "output", 4))
+        self.assertEqual(find(nl)[0], ("a_req", "a_ready", ["a_dat_"]))
+        self.assertEqual(find(nl)[1], ("a_valid", "a_ready", ["a_dat_"]))
+
     def test_not_handshakes(self):
         nl, _ = ports(("a_valid", "output", 2), ("a_ready", "input", 1),     # 2 bits
                       ("b_valid", "input", 1), ("b_ready", "output", 1),     # the other way round
@@ -85,6 +142,11 @@ class Checks(unittest.TestCase):
         self.assertEqual(c.ports, {"clk": [clk], "v": nl.ports["out_valid"]["bits"],
                                    "r": nl.ports["out_ready"]["bits"], "d": nl.ports["out_data"]["bits"]})
         self.assertEqual(c.desc, "out_valid stays high, with out_data unchanged, until out_ready")
+        self.assertEqual(c.src, "")                                   # no source location: none given
+        nl, _ = ports(("out_valid", "output", 1), ("out_ready", "input", 1), ("out_a", "output", 1),
+                      ("out_b", "output", 2))
+        self.assertEqual(detect_handshakes(nl)[0].desc, "out_valid stays high, with out_a, out_b unchanged, until "
+                                                        "out_ready")
 
     def test_without_data(self):
         nl, _ = ports(("out_valid", "output", 1), ("out_ready", "input", 1))

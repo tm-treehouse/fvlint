@@ -913,7 +913,9 @@ name = "cdc/gray"
 files = ["../fixtures/cdc.sv"]
 top = "cdc_gray_ok"
 args = ["--checks", "cdc_unsync,cdc_gray"]
-engines = ["pdr", "smtbmc"]
+# PDR only: the proof needs g_a == gray(bin_a), which k-induction can't
+# find (with inc low, a state where they disagree lasts forever).
+engines = ["pdr"]
 expect = { "cdc_gray:g_a" = "PROVEN" }
 strict = true
 exit = 0

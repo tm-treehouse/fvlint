@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import unittest
 
-from fvlint.cdc import GRAY, clock_root, detect_cdc
+from fvlint.cdc import _INVERT, _KEEP_SENSE, _PASS, GRAY, clock_root, detect_cdc
 from fvlint.checks import WARN
 
 from .support import NB
@@ -63,6 +63,41 @@ class ClockRoots(unittest.TestCase):
         self.assertEqual(clock_root(nl, muxed[0], sense=True), (b.ca, None))
         self.assertEqual(clock_root(nl, undriven[0], sense=True), (undriven[0], False))
 
+    def test_every_logic_cell(self):
+        # Every cell type the walk passes through, and what it says about the sense.
+        unary = {"$not", "$buf", "$pos", "$logic_not", "$reduce_or", "$reduce_and", "$reduce_bool", "$_NOT_", "$_BUF_"}
+        for t in sorted(_PASS):
+            with self.subTest(type=t):
+                b = Domains()
+                en = b.input("en")
+                if t == "$mux":
+                    y = b.op(t, A=[b.ca], B=en, S=b.input("s"))
+                elif t in unary:
+                    y = b.op(t, A=[b.ca])
+                else:
+                    y = b.op(t, A=[b.ca], B=en)
+                nl = b.build()
+                self.assertEqual(clock_root(nl, y[0]), b.ca)
+                sense = True if t in _INVERT else False if t in _KEEP_SENSE else None
+                self.assertEqual(clock_root(nl, y[0], sense=True), (b.ca, sense))
+        self.assertEqual(_INVERT | _KEEP_SENSE | {"$mux", "$xor", "$xnor"}, _PASS)
+
+    def test_depth(self):
+        b = Domains()
+        b1 = b.op("$buf", A=[b.ca])
+        b2 = b.op("$buf", A=b1)
+        b3 = b.op("$buf", A=b2)
+        nl = b.build()
+        self.assertEqual([clock_root(nl, b3[0], depth=d) for d in (1, 2, 3)], [b2[0], b1[0], b.ca])
+
+    def test_first_input_that_leads_on(self):
+        b = Domains()
+        y = b.op("$and", A=[b.ca], B=[b.cb])
+        self.assertEqual(clock_root(b.build(), y[0]), b.ca)
+        b = Domains()
+        y = b.op("$reduce_or", w=1, A=[b.ca, b.cb])
+        self.assertEqual(clock_root(b.build(), y[0]), b.ca)
+
     def test_a_loop_ends(self):
         b = Domains()
         x = b.new(1)
@@ -99,6 +134,31 @@ class Crossings(unittest.TestCase):
                                            "registers, nothing between them)")
         self.assertEqual(checks[0].desc, "q reads other clock domains only through synchronizers")
 
+    def test_logic_before_a_synchronizer(self):
+        b = Domains()
+        a = b.reg("a", b.input("d"), b.ca)
+        s1 = b.reg("s1", b.op("$not", A=a), b.cb)                  # logic between: no synchronizer
+        b.reg("s2", s1, b.cb)
+        self.assertEqual([c.id for c in detect_cdc(b.build())], ["cdc_unsync:s1"])
+
+    def test_one_domain_pipeline(self):
+        b = Domains()
+        a = b.reg("a", b.input("d", 2), b.ca)
+        p = b.reg("p", a, b.ca)                                     # looks like a synchronizer, one domain
+        b.reg("r", p, b.ca)
+        b.reg("other", b.input("e"), b.cb)
+        self.assertEqual(detect_cdc(b.build()), [])
+
+    def test_a_combinational_loop(self):
+        b = Domains()
+        a = b.reg("a", b.input("d"), b.ca)
+        y = b.new(1)
+        x = b.op("$or", A=a, B=y)
+        b.cell(None, "$and", {"A": x, "B": b.input("en"), "Y": y}, {"Y_WIDTH": 1})
+        b.reg("q", y, b.cb)
+        (c,) = detect_cdc(b.build())
+        self.assertEqual((c.id, c.detail[:12]), ("cdc_unsync:q", "reads a from"))
+
     def test_many_sources_and_controls(self):
         b = Domains()
         srcs = [b.reg(f"a{i}", b.input(f"d{i}"), b.ca) for i in range(5)]
@@ -111,6 +171,13 @@ class Crossings(unittest.TestCase):
         checks = {c.target: c for c in detect_cdc(b.build())}
         self.assertTrue(checks["q"].detail.startswith("reads a0, a1, a2 and 2 more from another clock domain"))
         self.assertTrue(checks["r"].detail.startswith("reads en_a from"))
+        for n, shown in ((3, "a0, a1, a2 from"), (4, "a0, a1, a2 and 1 more from")):
+            b = Domains()
+            x = b.reg("a0", b.input("d0"), b.ca)
+            for i in range(1, n):
+                x = b.op("$or", A=x, B=b.reg(f"a{i}", b.input(f"d{i}"), b.ca))
+            b.reg("q", x, b.cb)
+            self.assertTrue(detect_cdc(b.build())[0].detail.startswith("reads " + shown), n)
 
     def test_resets_inputs_and_waivers(self):
         b = Domains()
@@ -164,6 +231,21 @@ class Gray(unittest.TestCase):
         ids = [c.id for c in detect_cdc(b.build())]
         self.assertIn("cdc_unsync:s1", ids)                         # s1[0] is no synchronizer stage now
         self.assertIn("cdc_gray:cnt", ids)                          # (its other two bits still are)
+
+    def test_waiver_and_source(self):
+        b = Domains()
+        c = b.net("cnt", b.new(2), fvlint_waive="cdc_gray", src="g.v:4.1-4.9")
+        b.ff(b.input("d", 2), b.ca, q=c)
+        s1 = b.reg("s1", c, b.cb)
+        b.reg("s2", s1, b.cb)
+        (chk,) = detect_cdc(b.build())
+        self.assertEqual((chk.waive_attr, chk.src), ("cdc_gray", "g.v:4"))
+        b = Domains()                                               # no net source: the register's
+        c = b.new(2)
+        b.ff(b.input("d", 2), b.ca, q=c, attrs={"src": "g.v:9.1-9.2"})
+        s1 = b.reg("s1", c, b.cb)
+        b.reg("s2", s1, b.cb)
+        self.assertEqual(detect_cdc(b.build())[0].src, "g.v:9")
 
     def test_wide_bus_depth(self):
         b, _ = self.bus(width=8)

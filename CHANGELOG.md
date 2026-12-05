@@ -5,7 +5,7 @@ SPDX-License-Identifier: ISC
 
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 Interfaces and clock domains, and fixes from running fvlint on Ibex, a
 SystemVerilog RISC-V core.
@@ -18,9 +18,11 @@ SystemVerilog RISC-V core.
   is high without ready, it stays high, with the data unchanged, until
   ready. `--handshake VALID,READY[,DATA...]` (`handshakes` in a project file)
   names one by hand or gives its exact data. Other requests and a sibling
-  interface's outputs (`*_shadow_o` next to `data_req_shadow_o`) aren't
-  data. The check runs on the top-level clock behind the registers, through
-  clock gates.
+  interface's outputs aren't data: `*_shadow_o` next to
+  `data_req_shadow_o` (Ibex's lockstep copies), and a group under a longer
+  prefix with a 1-bit strobe and a payload of its own (PicoRV32's
+  look-ahead `mem_la_*` next to `mem_valid`). The check runs on the
+  top-level clock behind the registers, through clock gates.
 * `cdc_unsync` (WARN, no solver): a register that reads another clock
   domain other than through a two-register synchronizer. Clock gates are
   followed back to their clock, so a gated clock is the same domain.
@@ -51,13 +53,29 @@ SystemVerilog RISC-V core.
   a variable shift's top bits unread, which looked like a truncation (Ibex's
   CHERIoT bounds). `shift_range` still checks a shift that moves every bit
   out.
+* `fsm_trap` leaves out an initialization state: when the reset state is
+  left unconditionally and every other reachable state is one strongly
+  connected set, that set is how the FSM runs, not a trap (Ibex's
+  instruction cache, `OUT_OF_RESET`). A reset state that can wait (an
+  `IDLE` with a self-loop) still makes the set a trap, and so does a single
+  state that is never left. Several traps of one FSM are reported in a
+  fixed order.
 * When Yosys' `fsm_extract` stops on a register (an internal assertion),
   the retry skips that register in every instance of its module, not only
-  the one it stopped on, and fvlint retries up to five times instead of
-  three. Ibex with lockstep has four copies of one FIFO whose storage
-  stops it, which used to cost every FSM check.
+  the one it stopped on, and with it every register written piece by
+  piece (unpacked arrays and structs: several flip-flop cells behind one
+  wire), where it mostly stops; up to five retries instead of three. Ibex
+  with CHERIoT and lockstep has 158 of them (capability CSRs, the
+  instruction cache's fill buffers, FIFO storage), which used to cost
+  every FSM check; now one retry does it.
 
 ### Tests
+
+* Unit tests for every cell type the clock walk passes and what each says
+  about the clock's sense, synchronizer look-alikes within one domain, a
+  combinational loop behind a crossing, and every accept name and sibling
+  rule of the handshake search; the new modules' mutation survivors are
+  killed or listed with a reason.
 
 * The fuzzer generates stream sources that keep their requests, drop them
   or change their data; its oracle watches them through registers of its
@@ -66,6 +84,13 @@ SystemVerilog RISC-V core.
   named by hand, an Ibex-like requester on a gated clock with lockstep
   shadow outputs) and clock-domain crossings (synchronized, unsynchronized,
   Gray and binary buses, a gated clock).
+
+### Examples
+
+* [ibex-fvlint](https://github.com/tm-treehouse/ibex-fvlint): lowRISC's
+  Ibex with fvlint in CI, in three parameter sets (one with CHERIoT,
+  lockstep and an instruction cache), with an environment built from the
+  assumption library and reviewed waivers.
 
 ## 0.7.0
 

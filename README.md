@@ -115,7 +115,11 @@ and suffix, `valid`/`vld` with `ready`/`rdy`, `req`/`request` with
 `gnt`/`grant`/`ack`/`ready`. Its data are the other outputs with the same
 prefix and suffix, except other requests and the outputs of a sibling
 interface: next to `data_req_shadow_o` (Ibex's lockstep copy of the bus),
-the `*_shadow_o` outputs belong to that one. The rule is AXI-Stream's, and
+the `*_shadow_o` outputs belong to that one, and outputs under a longer
+prefix, with a 1-bit strobe and a wider payload among them, are one of their
+own (PicoRV32's look-ahead `mem_la_read`, `mem_la_addr`, ... next to
+`mem_valid`); two halves of one value (`out_data_hi`, `out_data_lo`) stay
+data. The rule is AXI-Stream's, and
 OBI's for requests: once valid is high in a cycle without ready, it is still
 high in the next cycle, with the data unchanged. fvlint checks the design's
 own outputs, on the clock of the registers behind valid, followed back
@@ -233,7 +237,9 @@ reset is asserted (control inputs computed from the reset, such as
 `!rst_n || err`, are evaluated with it applied); Yosys' own guess of the reset
 state is used only for an asynchronous reset. Transitions taken while a reset
 is asserted are ignored when looking for trap states, so synchronous-reset
-FSMs work too.
+FSMs work too. A reset state the FSM leaves unconditionally, with every other
+state one set it moves around in (Ibex's instruction cache starts in
+`OUT_OF_RESET`), only initializes: that set isn't reported as a trap.
 
 ### Reset model
 
@@ -363,7 +369,7 @@ jobs:
         config: [default, irq]
     steps:
       - uses: actions/checkout@v7
-      - uses: tm-treehouse/fvlint@v0.7.0
+      - uses: tm-treehouse/fvlint@v0.8.0
         with:
           config: fvlint.toml        # the default
           configs: ${{ matrix.config }}
@@ -383,7 +389,11 @@ already has findings on new ones only, give its configurations a `baseline`
 minimal repository set up this way: a small design, a project file,
 assumptions, waivers and the workflow, with its CI passing.
 [picorv32-fvlint](https://github.com/tm-treehouse/picorv32-fvlint) runs
-fvlint on a real core, PicoRV32.
+fvlint on a real core, PicoRV32, and
+[ibex-fvlint](https://github.com/tm-treehouse/ibex-fvlint) on a large
+SystemVerilog one, lowRISC's Ibex, in three parameter sets (one with
+CHERIoT, lockstep and an instruction cache), with an environment from the
+assumption library and reviewed waivers.
 
 ### Results
 
@@ -554,7 +564,7 @@ fvlint's own suite:
 | Suite | What it covers |
 |---|---|
 | `tests/unit/` | unit tests of every module's internals, no toolchain needed (about 2 s). Netlists are built by hand for exact edge cases and also loaded from committed Yosys snapshots of `tests/unit/data/rtl` for the shapes Yosys really produces; SymbiYosys log parsing is tested on lines in the formats of real runs, verbatim for the irregular ones (a step-0 failure has no step number). The scheduler is tested with a scripted solver (refinement, replay, batching, deep BMC, vacuity) that also checks every job it is handed is closed (no bit a checker reads is left undriven), and against a solver that answers from a per-property truth table over many random mixes, so its verdicts must follow from the truth; external tools are tested with stub executables. Kept honest by branch coverage and mutation testing (below). |
-| `tests/regress/manifest.toml` | 112 case runs over the fixtures in `tests/fixtures`. Each fixture has clean structures and planted bugs, including a reproduction for every defect found in the design review: multi-clock false proofs, vacuous assumptions, parameter-disabled logic, synchronous-reset FSM traps, reset synchronizers, signed counters, register-bounded timers; and for the patterns found on PicoRV32: case statements in unreachable states, parameter-guarded timers, harmless and harmful `full_case` pragmas, wide counters and the horizon, up/down counters, statements told apart by FSM state, a module instantiated twice; and clean, guarded and buggy fixtures for every newer check (shifts, divisions, assumptions on internal nets, dead branches, truncation, FIFOs) and for baselines. Many cases run under both engines, plus a 200-counter throughput case. |
+| `tests/regress/manifest.toml` | 130 case runs over the fixtures in `tests/fixtures`. Each fixture has clean structures and planted bugs, including a reproduction for every defect found in the design review: multi-clock false proofs, vacuous assumptions, parameter-disabled logic, synchronous-reset FSM traps, reset synchronizers, signed counters, register-bounded timers; and for the patterns found on PicoRV32: case statements in unreachable states, parameter-guarded timers, harmless and harmful `full_case` pragmas, wide counters and the horizon, up/down counters, statements told apart by FSM state, a module instantiated twice; and clean, guarded and buggy fixtures for every newer check (shifts, divisions, assumptions on internal nets, dead branches, truncation, FIFOs, handshakes, clock-domain crossings) and for baselines, and an Ibex-like requester on a gated clock with lockstep shadow outputs. Many cases run under both engines, plus a 200-counter throughput case. |
 | `fvlint.fuzz` | soundness fuzzer: random designs (counters, registered guards, case statements, part-selects including narrow signed indices, memories, state machines (some overridden after the reset branch), second clocks, falling edges, synchronized resets, and flops that look like reset stages but that data can set; and the constructs fvlint settles without a proof: case statements inside FSM states, up/down counters under a small `--horizon`, `full_case` on signals set to `'x` or to a value first, parameter guards; and shifts and divisions by registers, sums stored in fewer bits, four-entry FIFOs with one guard wrong or none, and assumptions on internal nets). The generator writes down, for each construct it builds, when it is active and when it goes wrong, as plain Verilog. An independent oracle appends those monitors to its own copy of the design and re-checks every `PROVEN`, `VACUOUS`, `FAIL` and unreachable-state verdict, and the `INFO` verdicts that skip a proof (dead logic, the horizon), with a plain bounded model check: it uses none of fvlint's netlist, slicing, refinement, lemmas, PDR, check parameters, path conditions or reset discovery. A harmless `full_case` must be one the generator set to `'x`, and a construct whose parameter guard is 1 must have a check. Half the designs also run with `--dead-branches`: fvlint writes each branch's condition down as Verilog over the design's signals, and the oracle must reach every branch fvlint says is taken (within its witness's step) and must not reach one it says is dead; only that condition comes from fvlint's netlist. |
 
 ```

@@ -48,21 +48,15 @@ def clock_root(nl: Netlist, bit, depth: int = 16, sense: bool = False):
     while depth > 0 and bit not in seen and not is_const(bit):
         seen.add(bit)
         depth -= 1
-        if bit in nl.port_in:
-            break
         d = nl.driver.get(bit)
         if d is None:
-            break
+            break                                       # a top-level input, or undriven
         t = nl.ctype(d.cell)
-        if t in FF_TYPES and d.port == "Q":
-            break                                       # a divided or generated clock: a domain of its own
         if t not in _PASS:
-            break
+            break                                       # a register (a divided clock: a domain of its own), or logic
         nxt = None
         for _, bits in nl.inputs(d.cell):
             for b in bits:
-                if is_const(b):
-                    continue
                 dd = nl.driver.get(b)
                 # The gate's enable comes from a latch or logic; the clock from a port or a clock tree.
                 if b in nl.port_in or (dd is not None and nl.ctype(dd.cell) in _PASS):
@@ -119,8 +113,8 @@ class _Sources:
 def detect_cdc(nl: Netlist, reset_bits=()) -> list:
     """cdc_unsync and cdc_gray checks."""
     resets = set(reset_bits)
-    regs = [c for c, x in nl.cells.items() if x["type"] in FF_TYPES and "D" in x["connections"]
-            and x["type"] != "$anyinit"]
+    # Cells with no clock ($anyinit, latches, $sr) get no domain.
+    regs = [c for c, x in nl.cells.items() if x["type"] in FF_TYPES]
     domain = {c: _domain(nl, c) for c in regs}
     if len({d for d in domain.values() if d is not None}) < 2:
         return []
@@ -158,7 +152,7 @@ def detect_cdc(nl: Netlist, reset_bits=()) -> list:
             checks.append(c)
     for cell, by_dom in sorted(gray.items()):
         offsets = sorted(set().union(*by_dom.values()))
-        if len(offsets) < 2 or nl.param(cell, "CLK_POLARITY", 1) != 1:
+        if len(offsets) < 2 or nl.param(cell, "CLK_POLARITY") != 1:
             continue
         q = nl.conn(cell, "Q")
         bits = [q[i] for i in offsets]

@@ -7,8 +7,10 @@ that accepts it (`out_ready`, `data_gnt_i`), found by name: the same prefix
 and suffix, `valid`/`vld` with `ready`/`rdy`, `req`/`request` with
 `gnt`/`grant`/`ack`/`ready`.  Its data are the other outputs with that prefix
 and suffix (`data_addr_o`, `data_we_o`, ...), except other requests and a
-sibling interface's outputs (next to `data_req_shadow_o`, the `*_shadow_o`
-outputs belong to it).  The rule (AXI-Stream's, OBI's for requests): once
+sibling interface's outputs: next to `data_req_shadow_o`, the `*_shadow_o`
+outputs belong to it, and a group under a longer prefix with a 1-bit strobe
+of its own (PicoRV32's `mem_la_read`, `mem_la_addr`, ... next to
+`mem_valid`) is one.  The rule (AXI-Stream's, OBI's for requests): once
 valid is high in a cycle without ready, in the next cycle valid is still
 high and the data are unchanged.  Checked while no
 reset is active, on the clock of the registers behind valid.
@@ -72,21 +74,28 @@ def _data(nl: Netlist, name: str, p: str, s: str | None) -> list:
     """The outputs with valid's prefix and suffix, other than valid itself,
     other valids (a name with valid/req in it) and the outputs of a sibling
     interface: with `data_req_shadow_o` next to `data_req_o`, the outputs
-    ending in `_shadow_o` belong to that one (Ibex's lockstep copies)."""
+    ending in `_shadow_o` belong to that one (Ibex's lockstep copies); and
+    outputs under a longer prefix that no output has alone, among them a
+    1-bit one and a wider one, are an interface of their own (`mem_la_read`
+    and `mem_la_addr` next to `mem_valid`: PicoRV32's look-ahead
+    interface).  Two halves of one value (`out_data_hi`, `out_data_lo`)
+    stay data."""
     def middle(n):
         if not n.startswith(p) or (s and not n.endswith(s)):
             return None
         return n[len(p):len(n) - len(s)] if s else n[len(p):]
     outs = {n: middle(n) for n, x in nl.ports.items() if n != name and x["direction"] == "output"}
     outs = {n: m for n, m in outs.items() if m}
-    tags = set()
-    for m in outs.values():
+    tags, groups = set(), {}
+    for n, m in outs.items():
         tok = m.split("_")
         if len(tok) > 1 and tok[0].lower() in _WORDS:
             tags.add("_" + "_".join(tok[1:]))
+        groups.setdefault(tok[0], set()).add(len(nl.ports[n]["bits"]))
+    own = {h for h, widths in groups.items() if 1 in widths and max(widths) > 1 and h not in outs.values()}
     return sorted(n for n, m in outs.items()
                   if not _VALID.match(n) and not _WORDS & {t.lower() for t in m.split("_")}
-                  and not any(m.endswith(t) for t in tags))
+                  and not any(m.endswith(t) for t in tags) and m.split("_")[0] not in own)
 
 
 def _clock(nl: Netlist, bits: list):

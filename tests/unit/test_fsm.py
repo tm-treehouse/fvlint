@@ -301,6 +301,26 @@ class Analysis(TempDirCase):
         traps = [(c.id, c.preset) for c in checks if c.kind == "fsm_trap"]
         self.assertEqual(traps, [("fsm_trap:st={2'b10, 2'b11}", WARN)])
 
+    def test_initialization_state_is_not_a_way_out(self):
+        # Ibex's icache: OUT_OF_RESET -> AWAIT -> INVAL -> IDLE -> AWAIT ...
+        # The reset state is left unconditionally: no trap.
+        trans = [(0, "", 1), (1, "", 1), (1, "", 2), (2, "", 3), (2, "", 1), (3, "", 3), (3, "", 1)]
+        nl, p = self.build(["00", "01", "10", "11"], trans)
+        self.assertEqual([c.kind for c in analyse_fsms(nl, p)[0]], ["fsm_summary"])
+        nl, p = self.build(["00", "01", "10"], [(0, "", 1), (1, "", 2), (2, "", 1)])      # two states after it
+        self.assertEqual([c.kind for c in analyse_fsms(nl, p)[0]], ["fsm_summary"])
+        # A reset state that waits (IDLE): never getting back to it is a trap.
+        nl, p = self.build(["00", "01", "10", "11"], trans + [(0, "", 0)])
+        self.assertEqual([c.id for c in analyse_fsms(nl, p)[0] if c.kind == "fsm_trap"],
+                         ["fsm_trap:st={2'b01, 2'b10, 2'b11}"])
+        # One state that is never left (a sticky flag): still a trap.
+        nl, p = self.build(["0", "1"], [(0, "", 1), (1, "", 1)])
+        self.assertEqual([c.id for c in analyse_fsms(nl, p)[0] if c.kind == "fsm_trap"], ["fsm_trap:st={1'b1}"])
+        # Two ways to go, each a trap.
+        nl, p = self.build(["00", "01", "10", "11"], [(0, "", 1), (0, "", 2), (1, "", 1), (2, "", 3), (3, "", 2)])
+        self.assertEqual([c.id for c in analyse_fsms(nl, p)[0] if c.kind == "fsm_trap"],
+                         ["fsm_trap:st={2'b01}", "fsm_trap:st={2'b10, 2'b11}"])
+
     def test_reset_state_self_loop_is_not_a_trap(self):
         nl, p = self.build(["0", "1"], [(0, "", 0), (1, "", 1)])
         checks, _ = analyse_fsms(nl, p)

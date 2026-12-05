@@ -697,6 +697,22 @@ class Handshakes(CliCase):
         self.assertEqual(len(self.elab_calls), n)                          # before any work
 
 
+class ClockDomains(CliCase):
+    def test_only_when_asked_for(self):
+        calls = []
+
+        def fake(nl, reset_bits):
+            calls.append(list(reset_bits))
+            return []
+        with mock.patch.object(cli, "detect_cdc", fake):
+            self.run_cli()
+            self.run_cli("--checks", "cdc_unsync")
+            self.run_cli("--checks", "cdc_gray")
+            self.assertEqual(len(calls), 3)
+            self.run_cli("--checks", "counter_overflow,handshake")
+            self.assertEqual(len(calls), 3)                                # not asked for: not looked for
+
+
 class Baselines(CliCase):
     """--baseline / --update-baseline on snap_counters, where the acc checks fail."""
 

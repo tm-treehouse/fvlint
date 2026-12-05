@@ -12,6 +12,7 @@ import shutil
 from dataclasses import dataclass, field
 from importlib import resources
 
+from .netlist import FF_TYPES
 from .tools import IDENT, Toolchain, ToolError, yosys_arg
 
 
@@ -170,28 +171,59 @@ MAX_FSM_RETRIES = 5
 _EXTRACTING = re.compile(r"Extracting FSM `\\?(.+?)' from module")
 
 
-def _fsm_commands(skip: list) -> str:
+def _fsm_commands(skip: list, exact=()) -> str:
     """Yosys commands (after the elaborated design is loaded) that write
-    fsm.json, leaving the registers in `skip` out of FSM extraction."""
+    fsm.json, leaving the registers in `skip` (in every instance of their
+    module) and `exact` (by full name) out of FSM extraction."""
     # Ask fsm_detect to consider every register (except ones driving ports),
     # not only those it would re-encode for synthesis.
     cmds = ("proc\nflatten\nopt -nodffe -nosdff\n"
             "setattr -set fsm_encoding \"auto\" t:$dff t:$adff %u %co1:+[Q] w:* %i x:* %d\n")
-    if skip:
-        # Wildcards in a name would be patterns: let them match any character.
-        # A register that stops fsm_extract stops it in every instance of its
-        # module (a primitive's main and lockstep copies), so skip the same
-        # name, by its last two levels, everywhere.
-        esc = lambda n: re.sub(r"[][*?\\]", "?", n)  # noqa: E731
-        pats = []
-        for n in skip:
-            parts = n.split(".")
-            pats.append("w:" + esc(n))
-            if len(parts) > 2:
-                pats.append("w:*." + esc(".".join(parts[-2:])))
+    pats = [p for n in skip for p in _skip_patterns(n)] + ["w:" + _esc(n) for n in exact]
+    if pats:
         names = " ".join(dict.fromkeys(pats))
         cmds += f"setattr -set fsm_encoding \"none\" {names}\n"
     return cmds + "fsm_detect\nfsm_extract\nwrite_json fsm.json\n"
+
+
+def _esc(name: str) -> str:
+    """Wildcards in a name would be patterns: let them match any character."""
+    return re.sub(r"[][*?\\]", "?", name)
+
+
+def _skip_patterns(name: str) -> list:
+    """A register that stops fsm_extract stops it in every instance of its
+    module (a primitive's main and lockstep copies): its name, and the same
+    name by its last two levels everywhere."""
+    parts = name.split(".")
+    pats = ["w:" + _esc(name)]
+    if len(parts) > 2:
+        pats.append("w:*." + _esc(".".join(parts[-2:])))
+    return pats
+
+
+def piecewise_registers(main_json: str) -> list:
+    """Registers (wires) whose bits come from more than one flip-flop cell:
+    unpacked arrays and structs written piece by piece (slang gives every
+    element and field its own).  fsm_extract stops on many of them with an
+    internal assertion; none is a state machine's state."""
+    try:
+        with open(main_json) as f:
+            design = json.load(f)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for mod in design.get("modules", {}).values():
+        owner = {}
+        for name, cell in mod.get("cells", {}).items():
+            if cell.get("type") in FF_TYPES:
+                for b in cell.get("connections", {}).get("Q", []):
+                    owner[b] = name
+        for name, net in mod.get("netnames", {}).items():
+            cells = {owner[b] for b in net.get("bits", []) if b in owner}
+            if len(cells) > 1:
+                out.append(name)
+    return sorted(set(out))
 
 
 def failed_fsm(log_full: str) -> str | None:
@@ -269,22 +301,29 @@ def elaborate(src: Sources, top: str, frontend: str, tools: Toolchain, outdir: s
         if frontend == "yosys" and "syntax error" in tail:
             hint = "\nhint: Yosys' built-in parser covers only part of SystemVerilog; try --frontend slang"
         raise ToolError(f"elaboration failed (see {log}.full):\n{tail}{hint}")
-    # fsm_extract can stop Yosys on one register it can't handle (an internal
-    # assertion); extract the others without it.
-    fsm_warning, skipped, failed_log = None, [], log + ".full"
+    # fsm_extract can stop Yosys on a register it can't handle (an internal
+    # assertion); extract the others without it.  After the first stop, the
+    # registers written piece by piece, where it mostly stops, are left out
+    # too, all at once.
+    fsm_warning, skipped, piecewise, failed_log = None, [], None, log + ".full"
     while rc != 0 or not os.path.exists(fsm_json):
         name = failed_fsm(failed_log)
-        if name is None or name in skipped or len(skipped) >= MAX_FSM_RETRIES:
+        if name is not None and piecewise is None:
+            piecewise = [n for n in piecewise_registers(main) if n != name]
+        if name is None or name in skipped or name in piecewise or len(skipped) >= MAX_FSM_RETRIES:
             fsm_warning = (f"FSM extraction failed in Yosys; FSM checks skipped (see "
                            f"{os.path.basename(failed_log)})")
             break
         skipped.append(name)
-        rc = tools.run_yosys("read_rtlil fvl_elab.il\n" + _fsm_commands(skipped), edir, "fsm", allow_fail=True)
+        rc = tools.run_yosys("read_rtlil fvl_elab.il\n" + _fsm_commands(skipped, piecewise), edir, "fsm",
+                             allow_fail=True)
         failed_log = os.path.join(edir, "fsm.log.full")
     else:
         if skipped:
+            n = len(piecewise or ())
+            also = f" and {n} register{'s' if n > 1 else ''} written piece by piece" if n else ""
             fsm_warning = (f"FSM extraction failed in Yosys on {', '.join(skipped)}; FSM checks skip "
-                           f"{'it' if len(skipped) == 1 else 'them'} (see elab.log.full)")
+                           f"{'it' if len(skipped) == 1 else 'them'}{also} (see elab.log.full)")
 
     assume_ports = None
     if assume_file:
