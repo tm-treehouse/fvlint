@@ -17,7 +17,9 @@ from .branches import detect_branches, reach_verdicts
 from .checks import ERROR, FAIL, HORIZON, INFO, PROVEN, UNKNOWN, VACUOUS, WAIVED, Result, merge_parts
 from .detect import detect_all, fmt_cycles, harmless_full_case
 from .elaborate import Sources, elaborate, elaborate_without_full_case
+from .cdc import detect_cdc
 from .fifo import detect_fifos, settle_pointers
+from .handshake import detect_handshakes, parse as parse_handshake
 from .engine import Engine, Options
 from .fsm import analyse_fsms, dead_in_unreachable_states
 from .netlist import Netlist, display_path
@@ -27,8 +29,8 @@ from .tools import Toolchain, ToolError
 from .waivers import Waivers
 
 KINDS = ["counter_overflow", "counter_underflow", "parallel_case", "full_case", "index_range",
-         "shift_range", "div_zero", "truncation", "mem_addr", "fifo_overflow", "fifo_underflow",
-         "fsm_unreachable", "fsm_trap", "fsm_reset", "fsm_summary", "dead_branch"]
+         "shift_range", "div_zero", "truncation", "mem_addr", "fifo_overflow", "fifo_underflow", "handshake",
+         "cdc_unsync", "cdc_gray", "fsm_unreachable", "fsm_trap", "fsm_reset", "fsm_summary", "dead_branch"]
 # What runs without --checks.  Dead branches are opt-in (--dead-branches): a
 # check for every if/else arm, case item and ?: choice costs time, and
 # defensive code (an else that can't happen) is dead on purpose.
@@ -179,6 +181,8 @@ def build_parser():
     g = p.add_argument_group("selection and output")
     g.add_argument("--checks", help="comma-separated check kinds to run: " + ",".join(KINDS)
                    + " (default: all but dead_branch)")
+    g.add_argument("--handshake", action="append", default=[], metavar="VALID,READY[,DATA...]",
+                   help="a handshake on top-level ports that the names don't give away (repeatable)")
     g.add_argument("--dead-branches", action="store_true",
                    help="also look for dead branches: if/else arms, case items and ?: choices whose "
                         "condition never holds after reset (WARN)")
@@ -240,6 +244,11 @@ def main(argv=None, project: dict | None = None) -> int:
         print("fvlint: no source files", file=sys.stderr)
         return 2
     baseline = None
+    try:
+        handshakes = [parse_handshake(h) for h in args.handshake]
+    except ValueError as e:
+        print(f"fvlint: {e}", file=sys.stderr)
+        return 2
     if args.update_baseline and not args.baseline:
         print("fvlint: --update-baseline needs --baseline FILE (the file to write)", file=sys.stderr)
         return 2
@@ -286,6 +295,10 @@ def main(argv=None, project: dict | None = None) -> int:
         fifos, pointers = detect_fifos(nl, dict(resets.inactive_conds()))
         settle_pointers(checks, pointers)
         checks += fifos
+    if "handshake" in kinds:
+        checks += detect_handshakes(nl, handshakes)
+    if kinds & {"cdc_unsync", "cdc_gray"}:
+        checks += detect_cdc(nl, [r.bit for r in resets.all()])
     if "dead_branch" in kinds:
         checks += detect_branches(nl, dict(resets.inactive_conds()))
     if elab["fsm_warning"]:

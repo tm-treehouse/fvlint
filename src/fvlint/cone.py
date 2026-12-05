@@ -112,9 +112,18 @@ def clocks(nl: Netlist, spec: ConeSpec) -> set:
 
 def needs_multiclock(nl: Netlist, spec: ConeSpec) -> bool:
     """SymbiYosys' default model steps every flip-flop on one global clock.
-    That is only faithful for a single clock net and edge without latches."""
+    That is only faithful for a single clock net and edge without latches,
+    and only for a clock that comes into the job from outside: a clock the
+    job's own logic derives (a clock gate, `clk & en`) is one SymbiYosys
+    rejects there, and one whose registers really hold while it is off."""
     c = clocks(nl, spec)
-    return len(c) > 1 or ("latch", 0) in c
+    if len(c) > 1 or ("latch", 0) in c:
+        return True
+    for bit, _ in c:
+        d = nl.driver.get(bit)
+        if d is not None and d.cell in spec.keep:
+            return True
+    return False
 
 
 _SAN = re.compile(r"[^A-Za-z0-9_.$]")

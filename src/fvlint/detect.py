@@ -215,6 +215,35 @@ def forward(nl: Netlist, bits: list, max_depth=16):
     return _forward_walk(nl, list(bits), [], max_depth, [MAX_FORWARD])
 
 
+def defined(nl: Netlist, bits: list, max_depth: int = 16) -> list:
+    """Conditions under which `bits` are not a don't-care: through each mux
+    where one input is all 'x (`alu_out = 'bx` before a case, a value slang
+    leaves undefined where a function doesn't return it), the select must
+    pick the other input.  A check on an operand applies only while these
+    hold: a designer's don't-care can't make a finding."""
+    out = []
+    bits = list(bits)
+    while bits and is_const(bits[-1]):
+        bits.pop()                                       # an operand's extension to the result width
+    for _ in range(max_depth):
+        d = nl.whole_driver(bits)
+        if d is None or nl.ctype(d[0]) != "$mux" or d[1] != "Y":
+            break
+        cell, _, off = d
+        w = len(bits)
+        a, b = nl.conn(cell, "A")[off:off + w], nl.conn(cell, "B")[off:off + w]
+        s = nl.conn(cell, "S")[0]
+        if all(x == "x" for x in a) and not all(x == "x" for x in b):
+            out.append((s, 1))
+            bits = b
+        elif all(x == "x" for x in b) and not all(x == "x" for x in a):
+            out.append((s, 0))
+            bits = a
+        else:
+            break
+    return out
+
+
 # Yosys' names for a signal's intermediate values: `$0\q[3:0]` from proc (and
 # `$flatten\u_x.$0\q`, `u_x.$0\q` once flattened), `$0$memwr$\mem$...` for
 # the data a memory write port writes.
@@ -718,6 +747,7 @@ def detect_index(nl: Netlist):
         if not signed and hi >= top:
             continue
         conds, dest = forward(nl, y)
+        conds = clean_conds(conds + defined(nl, b), nl) if conds is not None else None
         if conds is None:
             continue
         src = nl.cell_src(cell)
@@ -770,6 +800,7 @@ def detect_shift(nl: Netlist):
         if width == 0 or _max_value(b) < width:
             continue                                     # the amount can't reach the width
         conds, dest = forward(nl, y)
+        conds = clean_conds(conds + defined(nl, b), nl) if conds is not None else None
         if conds is None:
             continue
         src = nl.cell_src(cell)
@@ -795,6 +826,7 @@ def detect_div(nl: Netlist):
             continue                                     # constant, or a bit that is always 1
         y = nl.conn(cell, "Y")
         conds, dest = forward(nl, y)
+        conds = clean_conds(conds + defined(nl, b), nl) if conds is not None else None
         if conds is None:
             continue
         src = nl.cell_src(cell)
@@ -806,7 +838,10 @@ def detect_div(nl: Netlist):
 
 
 # -------------------------------------------------------------- truncation
-TRUNC_OPS = {"$add": "+", "$sub": "-", "$mul": "*", "$shl": "<<", "$sshl": "<<<", "$neg": "unary -"}
+# Not shifts: a left shift drops its top bits on purpose (masks), slang turns
+# a constant one into wiring that leaves a variable shift's top bits unread,
+# and shift_range already checks a shift that moves everything out.
+TRUNC_OPS = {"$add": "+", "$sub": "-", "$mul": "*", "$neg": "unary -"}
 
 
 def _significant(bits: list) -> int:
@@ -817,19 +852,17 @@ def _significant(bits: list) -> int:
 def _natural_width(nl: Netlist, cell: str, signed: bool) -> int:
     """How many low bits of the result can be other than zero (or, signed,
     other than the sign): a sum one more than its widest operand, a product
-    both widths, a left shift the value's width plus the largest amount.
-    Unsized constants make Yosys compute `c + 1` in 32 bits; only these
-    bits can be lost.  A difference or negation can borrow into every bit."""
+    both widths.  Unsized constants make Yosys compute `c + 1` in 32 bits;
+    only these bits can be lost.  A difference or negation can borrow into
+    every bit."""
     t, y = nl.ctype(cell), nl.conn(cell, "Y")
     a, b = nl.conn(cell, "A"), nl.conn(cell, "B")
     if signed or t in ("$sub", "$neg"):
         return len(y)
     if t == "$add":
         n = max(_significant(a), _significant(b)) + 1
-    elif t == "$mul":
+    else:                                                       # $mul
         n = _significant(a) + _significant(b)
-    else:                                                       # shifts
-        n = _significant(a) + _max_value(b)
     return min(n, len(y))
 
 
@@ -855,6 +888,9 @@ def detect_truncation(nl: Netlist):
         if n <= k:
             continue                                            # nothing above the kept bits can be set
         conds, dest = forward(nl, y[:k])
+        a_bits, b_bits = nl.conn(cell, "A"), nl.conn(cell, "B")
+        if conds is not None:
+            conds = clean_conds(conds + defined(nl, a_bits) + (defined(nl, b_bits) if b_bits else []), nl)
         if conds is None:
             continue
         a, b = nl.conn(cell, "A"), nl.conn(cell, "B")

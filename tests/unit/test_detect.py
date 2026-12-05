@@ -9,8 +9,8 @@ import unittest
 from fvlint.checks import INFO, Check
 from fvlint.detect import (MAX_FORWARD, MAX_PATHS, _bits_label, _compares, _dedupe, _dest_name, _fit, _guard,
                            _label, _operand_is, _signed_val, clean_conds, detect_all, detect_case, detect_counters,
-                           detect_div, detect_index, detect_memory, detect_shift, detect_truncation, fmt_cycles,
-                           forward, harmless_full_case, min_cycles_to_wrap, mux_sources)
+                           defined, detect_div, detect_index, detect_memory, detect_shift, detect_truncation,
+                           fmt_cycles, forward, harmless_full_case, min_cycles_to_wrap, mux_sources)
 
 from .support import NB, const, load_snapshot
 
@@ -1340,6 +1340,87 @@ class Shifts(unittest.TestCase):
         self.assertEqual(sorted(c.id for c in detect_shift(b.build())), ["shift_range:o", "shift_range:o#1"])
 
 
+class DontCares(unittest.TestCase):
+    """An operand that is a don't-care ('x) in some cycles: checks on it apply
+    only while it isn't."""
+
+    def test_defined(self):
+        b = NB()
+        v, s1, s2 = b.input("v", 4), b.input("s1")[0], b.input("s2")[0]
+        x4 = ["x"] * 4
+        inner = b.mux(x4, v, s1)                              # s1 ? v : 'x
+        outer = b.mux(inner, x4, s2)                          # s2 ? 'x : inner
+        nl = b.build()
+        self.assertEqual(defined(nl, outer), [(s2, 0), (s1, 1)])
+        self.assertEqual(defined(nl, outer + ["0", "0"]), [(s2, 0), (s1, 1)])   # zero-extended
+        self.assertEqual(defined(nl, v), [])
+        self.assertEqual(defined(nl, inner), [(s1, 1)])
+        self.assertEqual(defined(nl, outer, max_depth=1), [(s2, 0)])
+        self.assertEqual(defined(nl, []), [])
+        self.assertEqual(defined(nl, ["0", "0"]), [])
+        b = NB()
+        v, w, s = b.input("v", 4), b.input("w", 4), b.input("s")[0]
+        both = b.mux(v, w, s)                                 # no don't-care
+        allx = b.mux(["x"] * 4, ["x"] * 4, s)
+        y = b.op("$add", A=v, B=w)                            # not a mux
+        nl = b.build()
+        self.assertEqual((defined(nl, both), defined(nl, allx), defined(nl, y)), ([], [], []))
+        self.assertEqual(defined(nl, both[:2]), [])
+
+    def operand(self, b):
+        """A 4-bit value that is 'x unless d."""
+        self.d = b.input("d")[0]
+        return b.mux(["x"] * 4, b.input("v", 4), self.d)
+
+    def test_every_operand_check_waits_for_a_defined_operand(self):
+        b = NB()
+        amt = self.operand(b)
+        b.net("o1", b.op("$shl", w=8, A=b.input("a", 8), B=amt))
+        nl = b.build()
+        self.assertEqual(detect_shift(nl)[0].conds, [(self.d, 1)])
+        b = NB()
+        div = self.operand(b)
+        b.net("o2", b.op("$div", w=8, A=b.input("a", 8), B=div))
+        self.assertEqual(detect_div(b.build())[0].conds, [(self.d, 1)])
+        b = NB()
+        idx = self.operand(b)
+        b.net("o3", b.op("$shiftx", w=2, A=b.input("a", 8), B=idx))
+        self.assertEqual(detect_index(b.build())[0].conds, [(self.d, 1)])
+        b = NB()
+        a = self.operand(b)
+        y = b.op("$add", w=8, A=a + ["0"] * 4, B=b.input("c", 8))
+        b.ff(y[:4], b.input("clk")[0], q=b.net("q", b.new(4)))
+        self.assertEqual(detect_truncation(b.build())[0].conds, [(self.d, 1)])
+        b = NB()
+        c = self.operand(b)
+        y = b.op("$add", w=8, A=b.input("a", 8), B=c + ["0"] * 4)
+        b.ff(y[:4], b.input("clk")[0], q=b.net("q", b.new(4)))
+        self.assertEqual(detect_truncation(b.build())[0].conds, [(self.d, 1)])
+        b = NB()                                              # unary: no B
+        y = b.op("$neg", w=8, A=self.operand(b))
+        b.ff(y[:4], b.input("clk")[0], q=b.net("q", b.new(4)))
+        self.assertEqual(detect_truncation(b.build())[0].conds, [(self.d, 1)])
+
+    def test_a_dont_care_where_the_result_is_used_drops_the_check(self):
+        # Used only where the operand is 'x: never a defined use.
+        b = NB()
+        amt = self.operand(b)
+        y = b.op("$shl", w=8, A=b.input("a", 8), B=amt)
+        b.net("o1", b.mux(b.input("z", 8), y, b.op("$logic_not", A=[self.d])[0]))
+        nl = b.build()
+        self.assertEqual(len(detect_shift(nl)), 1)            # (two different bits: not seen as a contradiction)
+        b = NB()
+        amt = self.operand(b)
+        y = b.op("$shl", w=8, A=b.input("a", 8), B=amt)
+        b.net("o1", b.mux(b.input("z", 8), y, self.d))        # used when d: fine
+        self.assertEqual(detect_shift(b.build())[0].conds, [(self.d, 1)])
+        b = NB()
+        amt = self.operand(b)
+        y = b.op("$shl", w=8, A=b.input("a", 8), B=amt)
+        b.net("o1", b.mux(y, b.input("z", 8), self.d))        # used when !d, defined when d: never both
+        self.assertEqual(detect_shift(b.build()), [])
+
+
 class Truncation(unittest.TestCase):
     """detect_truncation on hand-made netlists: `q <= a OP b` with a narrow q."""
 
@@ -1415,11 +1496,9 @@ class Truncation(unittest.TestCase):
         (c,) = detect_truncation(self.build("$mul", 3, 2, 8, 4))                # 3 + 2 bits
         self.assertEqual((c.params["W"], c.desc[:6]), (5, "the * "))
         self.assertEqual(detect_truncation(self.build("$mul", 2, 2, 8, 4)), [])  # 4 bits: fits
-        (c,) = detect_truncation(self.build("$shl", 2, 2, 8, 4))                # 2 bits + up to 3
-        self.assertEqual((c.params["W"], c.desc[:7]), (5, "the << "))
-        self.assertEqual(detect_truncation(self.build("$shl", 2, 1, 8, 4)), [])  # 2 + 1: fits
-        (c,) = detect_truncation(self.build("$sshl", 2, 2, 8, 4))
-        self.assertEqual(c.desc, "the <<< result fits the 4 bit(s) it is stored in (5 can be set)")
+        # Shifts are no truncations: they drop their top bits on purpose.
+        for op in ("$shl", "$sshl"):
+            self.assertEqual(detect_truncation(self.build(op, 2, 2, 8, 4)), [])
         # A difference or negation can borrow into every bit.
         (c,) = detect_truncation(self.build("$sub", 4, 32, 32, 4, b_const=1))
         self.assertEqual((c.params["W"], c.desc[:8]), (32, "the - re"))

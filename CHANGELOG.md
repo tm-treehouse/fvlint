@@ -5,6 +5,68 @@ SPDX-License-Identifier: ISC
 
 # Changelog
 
+## Unreleased
+
+Interfaces and clock domains, and fixes from running fvlint on Ibex, a
+SystemVerilog RISC-V core.
+
+### New checks (on by default)
+
+* `handshake`: a top-level output `*_valid` or `*_req` with an input
+  `*_ready`, `*_gnt` or `*_ack` (and Ibex-style `_o`/`_i` suffixes) is a
+  handshake; its data are the other outputs with the same prefix. Once valid
+  is high without ready, it stays high, with the data unchanged, until
+  ready. `--handshake VALID,READY[,DATA...]` (`handshakes` in a project file)
+  names one by hand or gives its exact data. Other requests and a sibling
+  interface's outputs (`*_shadow_o` next to `data_req_shadow_o`) aren't
+  data. The check runs on the top-level clock behind the registers, through
+  clock gates.
+* `cdc_unsync` (WARN, no solver): a register that reads another clock
+  domain other than through a two-register synchronizer. Clock gates are
+  followed back to their clock, so a gated clock is the same domain.
+* `cdc_gray`: a register whose bits each cross to another domain through a
+  synchronizer changes at most one of them per clock.
+
+### Assumption library
+
+* `fvl_assume_obi #(W, RST_ACTIVE) (clk, rst, req, gnt, rvalid)`: an
+  OBI-style bus grants only a pending request and answers only granted
+  ones, at least a cycle later. Without it, Ibex executes instructions it
+  never fetched and then misbehaves on its data bus.
+
+### Behaviour changes
+
+* Checks on an operand (`index_range`, `shift_range`, `div_zero`,
+  `truncation`) apply only while the operand isn't a don't-care (`'x`): a
+  value the code leaves undefined where it isn't used, such as a function
+  result slang leaves `'x` on a path that doesn't compute it, no longer makes
+  a false `FAIL`. Found on Ibex's compressed decoder.
+* A cone whose clock comes from its own logic (a clock gate, `clk & en`)
+  is proven with the multi-clock model. SymbiYosys rejected such a job in
+  its one-clock model (a tool `ERROR`), and that model would have let the
+  gated registers update while the gate is off. Found on Ibex's register
+  file.
+* `truncation` no longer looks at left shifts: they drop their top bits on
+  purpose (masks), and slang turns a constant shift into wiring that leaves
+  a variable shift's top bits unread, which looked like a truncation (Ibex's
+  CHERIoT bounds). `shift_range` still checks a shift that moves every bit
+  out.
+* When Yosys' `fsm_extract` stops on a register (an internal assertion),
+  the retry skips that register in every instance of its module, not only
+  the one it stopped on, and fvlint retries up to five times instead of
+  three. Ibex with lockstep has four copies of one FIFO whose storage
+  stops it, which used to cost every FSM check.
+
+### Tests
+
+* The fuzzer generates stream sources that keep their requests, drop them
+  or change their data; its oracle watches them through registers of its
+  own (`Design.oracle_lines`, only in the oracle's copy).
+* Regression cases for handshakes (valid/ready and OBI names, combinational,
+  named by hand, an Ibex-like requester on a gated clock with lockstep
+  shadow outputs) and clock-domain crossings (synchronized, unsynchronized,
+  Gray and binary buses, a gated clock).
+
 ## 0.7.0
 
 Two more checks, on by default: truncation and FIFOs.

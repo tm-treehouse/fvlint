@@ -186,6 +186,58 @@ module fvl_fifo #(
   `FVL_EMIT
 endmodule
 
+// A handshake (valid v, ready r, data d): once v is high in a cycle without
+// r, in the next cycle v is still high and d unchanged; judged while c (no
+// reset active) holds in both cycles.
+module fvl_handshake #(
+  parameter integer W = 1,
+  parameter integer NC = 1,
+  parameter [NC-1:0] POL = 1,
+  parameter integer MODE = 0
+) (
+  input clk,
+  input v,
+  input r,
+  input [W-1:0] d,
+  input [NC-1:0] c
+);
+  wire live = &(~(c ^ POL));
+  reg pend = 1'b0;
+  reg [W-1:0] q;
+  always @(posedge clk) begin
+    pend <= live && v && !r;
+    q <= d;
+  end
+  wire en = live && pend;
+  wire ok = v && d == q;
+  `FVL_EMIT
+endmodule
+
+// A register's bits change at most one at a time (Gray coding): between two
+// clock edges where c (no reset active) holds, q differs in at most one bit.
+module fvl_gray #(
+  parameter integer W = 2,
+  parameter integer NC = 1,
+  parameter [NC-1:0] POL = 1,
+  parameter integer MODE = 0
+) (
+  input clk,
+  input [W-1:0] q,
+  input [NC-1:0] c
+);
+  wire live = &(~(c ^ POL));
+  reg seen = 1'b0;
+  reg [W-1:0] prev;
+  always @(posedge clk) begin
+    seen <= live;
+    prev <= q;
+  end
+  wire [W-1:0] x = q ^ prev;
+  wire en = live && seen;
+  wire ok = (x & (x - 1'b1)) == {W{1'b0}};
+  `FVL_EMIT
+endmodule
+
 // Hold the design in reset for the first CYCLES global time steps; unless
 // ANYTIME is set, reset then stays released (no mid-run or glitching resets).
 module fvl_reset_init #(parameter ACTIVE = 1, parameter integer CYCLES = 1,

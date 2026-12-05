@@ -387,6 +387,13 @@ class Elaboration(TempDirCase):
         self.assertIn('setattr -set fsm_encoding "none" w:a w:g?0?.st w:x?y w:p?q w:b?s\nfsm_detect\n',
                       _fsm_commands(["a", "g[0].st", "x*y", "p?q", "b\\s"]))
 
+    def test_fsm_commands_skip_every_instance(self):
+        # A register deeper than one level is skipped in every instance of its
+        # module, by its last two levels; a pattern shared by two is given once.
+        self.assertIn('setattr -set fsm_encoding "none" w:u_a.u_fifo.g?0?.storage w:*.g?0?.storage '
+                      'w:u_b.u_fifo.g?0?.storage\n',
+                      _fsm_commands(["u_a.u_fifo.g[0].storage", "u_b.u_fifo.g[0].storage"]))
+
     def test_assumptions(self):
         assume = self.write("fv/assume.sv", "module fvlint_assumptions(input [1:0] lane); endmodule\n")
         tools = FakeTools()
@@ -403,6 +410,7 @@ class Elaboration(TempDirCase):
         with open(os.path.join(cwd, ASSUME_LIB_FILE)) as f:
             self.assertEqual(f.read(), ASSUME_LIB)
         self.assertIn("module fvl_assume_handshake", ASSUME_LIB)
+        self.assertIn("module fvl_assume_obi", ASSUME_LIB)
 
     def test_assumption_port_names(self):
         ports = {"a": {"direction": "input", "bits": [2]}, "b": {"direction": "input", "bits": [3, 4]},

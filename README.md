@@ -6,8 +6,9 @@ SPDX-License-Identifier: ISC
 
 fvlint finds common hardware structures in your RTL (counters, `unique`/`parallel_case`
 statements, variable part-selects and shifts, divisions, narrowing assignments,
-non-power-of-two memories, FIFOs, FSMs), generates a small property for each one
-and proves it on **just the logic around that structure**. You get lint-style output and lint-style speed, but each result
+non-power-of-two memories, FIFOs, valid/ready and req/gnt interfaces, clock-domain
+crossings, FSMs), generates a small property for each one and proves it on
+**just the logic around that structure**. You get lint-style output and lint-style speed, but each result
 is a formal proof or a counterexample trace, not a pattern match.
 
 It is built entirely on open-source tools: Yosys for elaboration,
@@ -38,12 +39,19 @@ INFO  fsm_summary:u_framer.st             examples/demo/demo_top.sv:61  4 reacha
 | `truncation` | arithmetic result stored in fewer bits (`q <= a + b` with a narrow `q`) | the dropped bits are 0 (signed: copies of the sign) where the result is used |
 | `mem_addr` | memory whose depth is not a power of two | read/write addresses stay in range when enabled |
 | `fifo_overflow` / `fifo_underflow` | memory written at one pointer register and read at another (a FIFO) | no write while it is full (without a read), no read while it is empty |
+| `handshake` | output `*_valid`/`*_req` with input `*_ready`/`*_gnt` (top-level ports) | once raised without ready, valid stays high and its data unchanged until ready |
+| `cdc_unsync` (warning) | register reading another clock domain | it does so through a two-register synchronizer |
+| `cdc_gray` | register whose bits cross to another domain through synchronizers | it changes at most one of those bits per clock |
 | `fsm_unreachable` | FSM state register | every assigned or decoded state is reachable from reset |
 | `fsm_trap` (warning) | FSM state register | the FSM can get back to its reset state from every reachable state |
 | `dead_branch` (warning, opt-in) | if/else arm, case item, `?:` choice | the branch is taken in some state reachable from reset |
 
 Logic disabled by a parameter, even through a wire or an expression such as
-`ENABLE_IRQ && timer`, is recognized as dead and isn't checked at all.
+`ENABLE_IRQ && timer`, is recognized as dead and isn't checked at all. A
+check on an operand (an index, a shift amount, a divisor, a sum) applies
+only while the operand isn't a don't-care: a value the code leaves `'x`
+(`alu_out = 'bx` before a case, or a function result slang leaves undefined
+on a path that doesn't compute it) can't make a finding.
 
 ### Settled without a proof
 
@@ -76,7 +84,10 @@ Some checks are reported as `INFO` without a proof; `results.json` gives the
 
 ### Truncation
 
-`truncation` looks only at result bits that nothing reads and no one named:
+`truncation` looks at sums, differences, products and negations (not
+shifts, which drop their top bits on purpose; `shift_range` checks a shift
+that moves everything out), and only at result bits that nothing reads and
+no one named:
 an explicit slice of a named wire (`wire [7:0] s = a + b; q <= s[3:0]`) is a
 choice, not a truncation. Only bits that can actually be set count: an
 unsized constant makes Yosys compute `c + 1` in 32 bits, but for a 4-bit `c`
@@ -95,6 +106,38 @@ After the first overflow or underflow the count no longer matches the FIFO,
 so later events aren't judged: every `FAIL` is the first real one. A FIFO
 whose pointers can be loaded in mid-run (a flush) can't be counted this way
 and gets no FIFO checks.
+
+### Handshakes
+
+A handshake is a 1-bit output named like `out_valid` or `data_req_o` with a
+1-bit input that accepts it, `out_ready` or `data_gnt_i`: the same prefix
+and suffix, `valid`/`vld` with `ready`/`rdy`, `req`/`request` with
+`gnt`/`grant`/`ack`/`ready`. Its data are the other outputs with the same
+prefix and suffix, except other requests and the outputs of a sibling
+interface: next to `data_req_shadow_o` (Ibex's lockstep copy of the bus),
+the `*_shadow_o` outputs belong to that one. The rule is AXI-Stream's, and
+OBI's for requests: once valid is high in a cycle without ready, it is still
+high in the next cycle, with the data unchanged. fvlint checks the design's
+own outputs, on the clock of the registers behind valid, followed back
+through clock gates to the top-level clock (a combinational valid has
+nothing to hold); for its inputs, assume the same with
+`fvl_assume_handshake`. Only
+top-level ports count, so run a block as the top to check its interfaces.
+`--handshake VALID,READY[,DATA...]` (`handshakes = [...]` in a project file)
+names one the names don't give away, or the exact data of one they do: on
+Ibex, for instance, without the write data, which means nothing for a load.
+
+### Clock-domain crossings
+
+A register's clock domain is the root of its clock: a clock gate (`clk &
+en`) is the same domain, a divided clock (a register's output) its own. A
+register that reads another domain's register, through logic but no other
+register, is a `cdc_unsync` warning unless it is the first stage of a
+synchronizer: it samples one bit directly, and its output goes on to a
+register of its own domain and nothing else. A multi-bit register whose bits
+each cross through synchronizers is `cdc_gray`: it must change at most one
+of them per clock, or the other side can see a mix of old and new bits
+(Gray-coded FIFO pointers). Resets and top-level inputs are left out.
 
 ### Dead branches
 
@@ -400,6 +443,7 @@ active:
 | `fvl_assume_stable #(W, RST_ACTIVE) (clk, rst, v)` | `v` keeps its value from the first cycle after reset (configuration inputs, straps) |
 | `fvl_assume_handshake #(W, RST_ACTIVE) (clk, rst, valid, ready, data)` | a raised `valid` stays raised, with `data` unchanged, until a clock edge with `ready` |
 | `fvl_assume_pulse #(RST_ACTIVE) (clk, rst, p)` | `p` is never high in two consecutive cycles |
+| `fvl_assume_obi #(W, RST_ACTIVE) (clk, rst, req, gnt, rvalid)` | an OBI-style bus grants only a pending request and answers (`rvalid`) only granted ones, a cycle or more later; `W` bits count the outstanding ones |
 
 ```systemverilog
 module fvlint_assumptions (input clk, input rst_n, input in_valid, input in_ready,
@@ -570,7 +614,7 @@ or on demand.
   clocks, with several write ports, or whose pointers aren't plain registers
   (a read pointer computed ahead for a first-word-fall-through FIFO) aren't
   recognised.
-* **`truncation`** sees arithmetic (`+`, `-`, `*`, `<<`, unary `-`) whose
+* **`truncation`** sees arithmetic (`+`, `-`, `*`, unary `-`) whose
   result is wider than what is kept. Verilog sizes `a + b` to its widest
   operand or the destination, so a sum that overflows into a destination
   as wide as its operands loses its carry inside the expression; that is

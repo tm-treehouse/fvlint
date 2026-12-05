@@ -165,7 +165,7 @@ def _stage(src: Sources, assume_file, edir: str, transform=None, subdir: str = "
     return staged, (put(assume_file) if assume_file else None), (stage_root, orig_root)
 
 
-MAX_FSM_RETRIES = 3
+MAX_FSM_RETRIES = 5
 
 _EXTRACTING = re.compile(r"Extracting FSM `\\?(.+?)' from module")
 
@@ -179,7 +179,17 @@ def _fsm_commands(skip: list) -> str:
             "setattr -set fsm_encoding \"auto\" t:$dff t:$adff %u %co1:+[Q] w:* %i x:* %d\n")
     if skip:
         # Wildcards in a name would be patterns: let them match any character.
-        names = " ".join("w:" + re.sub(r"[][*?\\]", "?", n) for n in skip)
+        # A register that stops fsm_extract stops it in every instance of its
+        # module (a primitive's main and lockstep copies), so skip the same
+        # name, by its last two levels, everywhere.
+        esc = lambda n: re.sub(r"[][*?\\]", "?", n)  # noqa: E731
+        pats = []
+        for n in skip:
+            parts = n.split(".")
+            pats.append("w:" + esc(n))
+            if len(parts) > 2:
+                pats.append("w:*." + esc(".".join(parts[-2:])))
+        names = " ".join(dict.fromkeys(pats))
         cmds += f"setattr -set fsm_encoding \"none\" {names}\n"
     return cmds + "fsm_detect\nfsm_extract\nwrite_json fsm.json\n"
 

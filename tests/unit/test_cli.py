@@ -507,8 +507,8 @@ class Flow(CliCase):
     # Spelled out here, not read back from cli.KINDS: a misspelt entry there
     # would make that kind unselectable while a loop over KINDS still passes.
     ALL_KINDS = ["counter_overflow", "counter_underflow", "parallel_case", "full_case", "index_range",
-                 "shift_range", "div_zero", "truncation", "mem_addr", "fifo_overflow", "fifo_underflow",
-                 "fsm_unreachable", "fsm_trap", "fsm_reset", "fsm_summary", "dead_branch"]
+                 "shift_range", "div_zero", "truncation", "mem_addr", "fifo_overflow", "fifo_underflow", "handshake",
+                 "cdc_unsync", "cdc_gray", "fsm_unreachable", "fsm_trap", "fsm_reset", "fsm_summary", "dead_branch"]
 
     def test_every_check_kind_is_accepted(self):
         self.assertEqual(cli.KINDS, self.ALL_KINDS)
@@ -675,6 +675,26 @@ class Fifos(CliCase):
             self.assertEqual(len(calls), 2)
             self.run_cli("--checks", "fifo_overflow")
             self.assertEqual(len(calls), 3)
+
+
+class Handshakes(CliCase):
+    def test_option(self):
+        calls = []
+
+        def fake(nl, explicit):
+            calls.append(list(explicit))
+            return []
+        with mock.patch.object(cli, "detect_handshakes", fake):
+            self.run_cli("--handshake", "push,accept,word", "--handshake", "a,b")
+            self.assertEqual(calls[-1], [("push", "accept", ["word"]), ("a", "b", [])])
+            self.run_cli("--checks", "counter_overflow")
+            self.assertEqual(len(calls), 1)                                # not asked for: not looked for
+        rc, _, err = self.run_cli("--handshake", "push")
+        self.assertEqual(rc, 2)
+        self.assertIn("fvlint: --handshake 'push': give VALID,READY[,DATA...]", err)
+        n = len(self.elab_calls)
+        self.run_cli("--handshake", "x")
+        self.assertEqual(len(self.elab_calls), n)                          # before any work
 
 
 class Baselines(CliCase):
