@@ -214,20 +214,40 @@ def mutate(text: str, index: int) -> str:
     raise IndexError(index)
 
 
+# A mutant can loop while allocating or writing: within the timeout it could
+# take a CI runner's memory or disk (the runner then dies with the job).  Each
+# suite gets a memory and a file-size limit; going over makes the suite fail,
+# which counts the mutant as caught.
+SUITE_MEMORY = 3 << 30
+SUITE_FILE_SIZE = 256 << 20
+
+
+def _limit_suite():
+    """In the suite's process: the limits above (where the OS enforces them)."""
+    import resource
+    for which, v in ((resource.RLIMIT_AS, SUITE_MEMORY), (resource.RLIMIT_FSIZE, SUITE_FILE_SIZE)):
+        try:
+            resource.setrlimit(which, (v, v))
+        except (ValueError, OSError):
+            pass                                          # not enforced here (macOS: RLIMIT_AS)
+
+
 def _run_tests(worker: str, timeout: float, rundir: str) -> tuple[str, float]:
     """Run the unit suite of a worker directory (its own copy of src/ and a
     `tests` link) against that copy.  The suite runs in `rundir`, a fresh
     directory the caller removes: temporary files and anything a test writes
     to a relative path stay there, so parallel workers, and successive runs
     of one worker, never see each other's files, and a suite killed by the
-    timeout leaks nothing."""
+    timeout leaks nothing.  Its output is dropped (only the exit status
+    counts), so a mutant that prints in a loop can't fill this process."""
     env = dict(os.environ, FVLINT_SRC=os.path.join(worker, "src"), FVLINT_MUTATION_RUN="1",
                PYTHONDONTWRITEBYTECODE="1", TMPDIR=rundir)
     t0 = time.time()
     try:
         p = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", os.path.join(worker, "tests", "unit"),
                             "-t", worker, "-f", "-q"],
-                           cwd=rundir, env=env, capture_output=True, text=True, timeout=timeout)
+                           cwd=rundir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=timeout, preexec_fn=_limit_suite)
     except subprocess.TimeoutExpired:
         return "timeout", time.time() - t0
     return ("survived" if p.returncode == 0 else "killed"), time.time() - t0
