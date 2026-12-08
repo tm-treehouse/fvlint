@@ -10,6 +10,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from . import mutation
 from .support import TempDirCase
@@ -133,12 +134,12 @@ class Probe(unittest.TestCase):
         self.assertEqual(os.path.realpath(tempfile.gettempdir()), os.path.realpath(os.getcwd()))
 """
 
-    def worker(self, name):
+    def worker(self, name, probe=None):
         d = os.path.join(self.tmp, name)
         os.makedirs(os.path.join(d, "src", "fvlint"))
         tests = os.path.join(self.tmp, f"{name}_tests")
         self.write(f"{name}_tests/unit/__init__.py", "")
-        self.write(f"{name}_tests/unit/test_probe.py", self.PROBE)
+        self.write(f"{name}_tests/unit/test_probe.py", probe or self.PROBE)
         os.symlink(tests, os.path.join(d, "tests"))                 # as main() links the checkout's tests
         return d
 
@@ -150,6 +151,19 @@ class Probe(unittest.TestCase):
             run = tempfile.mkdtemp(dir=w, prefix="tmp")
             self.assertEqual(mutation._run_tests(w, 60, run)[0], "survived", w)
         self.assertFalse(os.path.exists(os.path.join(mutation.ROOT, "probe.txt")))
+
+    def test_limits(self):
+        # A suite that writes past the file-size limit fails (the mutant is
+        # caught); one that prints a lot is judged by its exit status alone.
+        big = ("import unittest\nclass T(unittest.TestCase):\n    def test(self):\n"
+               "        print('x' * 100000)\n        with open('big', 'wb') as f:\n"
+               "            f.write(b'0' * (2 << 20))\n")
+        w = self.worker("w2", big)
+        with mock.patch.object(mutation, "SUITE_FILE_SIZE", 1 << 20):
+            self.assertEqual(mutation._run_tests(w, 60, tempfile.mkdtemp(dir=w))[0], "killed")
+        self.assertEqual(mutation._run_tests(w, 60, tempfile.mkdtemp(dir=w))[0], "survived")
+        with mock.patch("resource.setrlimit", side_effect=ValueError):  # not enforced: no limit, no error
+            mutation._limit_suite()
 
 
 if __name__ == "__main__":
